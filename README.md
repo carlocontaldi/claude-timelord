@@ -1,5 +1,14 @@
 <h1 align="center">Claude Timelord</h1>
 
+> **time·lord** · US /ˈtaɪm.lɔrd/, UK /ˈtaɪm.lɔːd/ (*TIME-lord*) · *noun*, plural *timelords*
+>
+> The keeper of a shared time, who decides who goes on and who waits.
+>
+> *From* time, *Old English* tīma, *from a root meaning "to divide", and* lord, *Old English* hlāford, *from* hlāfweard,
+> *"bread-guardian": the one who kept the loaf and shared it out.*
+
+<br>
+
 Timelord pauses a Claude Code session so another one can go first. A slider above the prompt moves from Play through
 four states, from the ones that keep everything to the one that throws work away. Linux only for now.
 
