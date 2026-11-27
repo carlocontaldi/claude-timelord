@@ -1,0 +1,913 @@
+import { atom, read, update } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
+
+import type { FlagId, View } from '../types'
+import { FLAGS, HELD, BAND_KEYS, flagById, neighbour } from './flags'
+import type { Flag } from './flags'
+import {
+  FREEZE_MIN_S, RAISED_STREAM_STALL_SAFE_S, STREAM_STALL_SAFE_S, costText, formatLeft, freeWindow, freezeWindowS, NOTE_MAX_ROWS, emOf, noteRowsFor, noteRowChars, noteShares, padToEm,
+} from './window' // fmt: skip
+
+const view = atom({ plugin: 'timelord', key: 'view' } as const, null)
+
+const TICK_MS = 1000
+const WAIT_SLICE_S = 60
+const WAIT_TIMEOUT_MS = 120_000
+// Tool hooks have a 20-minute budget; past this the gate before the next request takes over.
+const TOOL_HOLD_MAX_MS = 18 * 60_000
+const CONFIRM_MS = 5000
+// The two flags that cost or risk the most take a second press within CONFIRM_MS.
+const CONFIRMED_FLAGS: readonly FlagId[] = ['stop', 'freeze']
+const FREEZE_GRACE_MS = 5000
+const BASH_DEFAULT_TIMEOUT_MS = 120_000
+const SUBSCRIPTION_CACHE_TTL_S = 3600
+const API_CACHE_TTL_S = 300
+const NOTE_HEADER = 'Note from the user, added while this session was paused:'
+const NOTE_HEADER_LIVE = 'Note from the user, sent while you were working:'
+const INFO_KEY = 'showInfo'
+// How long notes wait after a cancelled step for a message that was queued; none comes, they go out alone.
+const HANDOVER_WAIT_MS = 1000
+const AUTOMATED_ORIGINS = ['task-notification', 'scheduled-trigger', 'peer']
+const KEYS_KEY = 'showKeys'
+const NOTE_OPEN_KEY = 'showNote'
+const NOTE_EMOJI = '💬'
+const NOTE_KEY = 'm'
+const NOTE_FIELD = 'note'
+const NOTE_LABEL = `${NOTE_EMOJI} Steer`
+const ACTION_EM = emOf('88 pending') // Steer and pending are padded to it so the two buttons match
+const SIDE_COMPACT_CH = 10 // both ends of the compact band keep this much, so the slider is centered in the band
+const NOTE_PLACEHOLDER = 'Steer Claude: held now, delivered when you resume'
+const NOTE_PLACEHOLDER_LIVE = 'Steer Claude: sent now, delivered at the next step'
+const NOTE_ITEM_CHROME = 6 // cells a discard button and its gap take
+const TOO_LITTLE_TO_FREEZE = 'too little free window is left to freeze safely.'
+
+type Paths = { dir: string; state: string; control: string; held: string; notes: string; inflight: string; helper: string }
+type Origin = 'band' | 'remote' | 'esc' | 'prompt' | 'auto-thaw'
+type NoteOutcome = 'prompt' | 'live' | 'queued' | 'refused'
+
+let paths: Paths | undefined
+let sessionId = ''
+let pid = 0
+let pidStart = ''
+let cwd = ''
+let flag: FlagId = 'play'
+let flagSinceMs = 0
+let mainTurnId: string | undefined
+let isTurnRunning = false
+let wasInterrupted = false
+let isStreaming = false
+const lastRequestEndByLoop = new Map<string, number>() // main's and each running subagent's
+let contextTokens = 0
+let cacheTtlS = SUBSCRIPTION_CACHE_TTL_S
+let streamSafeS = STREAM_STALL_SAFE_S
+let freezeMaxS = Infinity
+let thawAtMs: number | null = null
+let armedFlag: FlagId | null = null
+let armedUntilMs = 0
+let freezeWindowSeconds = 0
+let lastControlSeq = ''
+let problem: string | null = null
+let isTicking = false
+let showInfo = false
+let showKeys = false
+let bandRequestId = ''
+let isNoteOpen = true
+let isPendingOpen = false
+let noteRows = 1
+let noteDraft = ''
+let sentPrompt: string | null = null
+let handover: { notes: string; untilMs: number } | undefined
+let commandDepth = 0
+let isLogStored = false
+let inflightNotes: string[] = []
+const deferredPrompts: string[] = []
+const ownPrompts = new Set<string>()
+let activeHolds = 0
+let notesLock: Promise<unknown> = Promise.resolve()
+let inflightLock: Promise<unknown> = Promise.resolve()
+let toolsLock: Promise<unknown> = Promise.resolve()
+let ticker: { cancel: () => void } | undefined
+const toolEndsAtMs = new Map<string, number>()
+
+async function run($: EngineInterface, argv: string[], timeoutMs = 10_000) {
+  return $.process.run(argv, { timeoutMs })
+}
+
+async function helper($: EngineInterface, ...args: string[]) {
+  const done = await run($, ['python3', paths!.helper, ...args])
+  if (done.exitCode !== 0) problem = `timelordctl ${args[0]} failed: ${done.stderr.trim().slice(0, 160)}`
+  return done
+}
+
+async function isHeld($: EngineInterface): Promise<boolean> {
+  return paths !== undefined && $.fs.exists(paths.held)
+}
+
+async function setHeld($: EngineInterface, isOn: boolean): Promise<void> {
+  if (isOn) await $.fs.write(paths!.held, String(Date.now()))
+  else await run($, ['rm', '-f', paths!.held])
+}
+
+// One freeze or thaw at a time: a sweep that overlaps a thaw would re-freeze shells after leaving Pause.
+function withToolsLock<T>(work: () => Promise<T>): Promise<T> {
+  const done = toolsLock.then(work)
+  toolsLock = done.catch(() => undefined)
+  return done
+}
+
+async function sweepTools($: EngineInterface): Promise<void> {
+  await withToolsLock(async () => {
+    if (flag === 'pause') await helper($, 'pause-tools', '--session', sessionId)
+  })
+}
+
+async function thawTools($: EngineInterface): Promise<void> {
+  await withToolsLock(() => helper($, 'resume-tools', '--session', sessionId))
+}
+
+// $.clock.sleep would spend the hook's 10 s budget; time inside $.process.run does not.
+async function holdWhileHeld($: EngineInterface, signal: AbortSignal, where: string, maxMs = Infinity): Promise<number> {
+  const startedAt = await $.clock.now()
+  $.ui.log(`${stateOf(flag)} ${where}`)
+  const waiter = `i=0; while [ -e "$0" ] && [ $i -lt ${WAIT_SLICE_S} ]; do sleep 1; i=$((i+1)); done`
+  activeHolds += 1
+  try {
+    await refresh($) // Hold turns from blinking green to yellow as soon as it lands
+    while (!signal.aborted && (await isHeld($)) && (await $.clock.now()) - startedAt < maxMs) {
+      await run($, ['sh', '-c', waiter, paths!.held], WAIT_TIMEOUT_MS)
+    }
+  } finally {
+    activeHolds -= 1
+  }
+  return (await $.clock.now()) - startedAt
+}
+
+// Hold blinks green while the current step is still running and turns yellow once it has landed.
+function look(f: Flag, shown: View): Flag {
+  return f.id === 'hold' && shown.holdPhase === 'held' ? { ...f, ...HELD } : f
+}
+
+function claimNotes($: EngineInterface): Promise<string | undefined> {
+  const claim = notesLock.then(async () => {
+    if (!paths || !(await $.fs.exists(paths.notes))) return undefined
+    isPendingOpen = false
+    const claimed = `${paths.notes}.${Date.now()}.claimed`
+    await run($, ['mv', '-f', paths.notes, claimed])
+    const text = (await $.fs.read(claimed)).trim()
+    await run($, ['rm', '-f', claimed])
+    return text ? `${NOTE_HEADER}\n${text}` : undefined
+  })
+  notesLock = claim.catch(() => undefined)
+  return claim
+}
+
+// A claimed note is its header line, then one queued line per note.
+function noteBody(notes: string): string {
+  return notes.split('\n').slice(1).join(' · ')
+}
+
+async function readNoteLines($: EngineInterface): Promise<string[]> {
+  if (!paths || !(await $.fs.exists(paths.notes))) return []
+  return (await $.fs.read(paths.notes)).split('\n').filter(line => line.trim())
+}
+
+// Drops the first queued line equal to `line`: the file is moved aside like a claim and the rest appended back,
+// so a `timelordctl note` written in between lands in the new file and is kept.
+async function discardNote($: EngineInterface, line: string): Promise<void> {
+  const discard = notesLock.then(async () => {
+    if (!paths || !(await $.fs.exists(paths.notes))) return
+    const aside = `${paths.notes}.${Date.now()}.discard`
+    await run($, ['mv', '-f', paths.notes, aside])
+    const lines = (await $.fs.read(aside)).split('\n').filter(entry => entry.trim())
+    await run($, ['rm', '-f', aside])
+    const at = lines.indexOf(line)
+    if (at >= 0) lines.splice(at, 1)
+    if (lines.length > 0) await run($, ['sh', '-c', 'printf "%s\\n" "$@" >> "$0"', paths.notes, ...lines])
+  })
+  notesLock = discard.catch(() => undefined)
+  await discard
+  await refresh($)
+}
+
+// Rows for a field that wraps, and the draft for a preview where the field is one line; neither touches the files.
+async function trackDraft($: EngineInterface, text: string, columns: number): Promise<void> {
+  noteDraft = text
+  noteRows = noteRowsFor(text, columns)
+  await update($, view, current => (current ? { ...current, noteDraft, noteRows } : current))
+}
+
+function resetDraft(): void {
+  noteRows = 1
+  noteDraft = ''
+}
+
+async function togglePending($: EngineInterface): Promise<void> {
+  isPendingOpen = !isPendingOpen
+  await refresh($)
+}
+
+// The row joins the main conversation, so a subagent that resumes cannot take a note meant for Claude.
+async function appendToMain($: EngineInterface, text: string, isRequeued = false): Promise<boolean> {
+  const refusal = await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } }).then(
+    done => done.deny,
+    err => String(err),
+  )
+  if (refusal === undefined) {
+    await logNotes($, text, 'to the conversation')
+    await markInflight($, text)
+    return true
+  }
+  $.ui.toast(`Your note was not delivered (${refusal}): ${text}`)
+  await record($, `${NOTE_EMOJI} Steer note ${NOTE_RESULT.refused} (${refusal})${isRequeued ? ', kept in the queue' : ''}: ${noteBody(text)}`)
+  return false
+}
+
+// A dim row in the chat, so what Timelord sent on your behalf stays in view; the model's copy is in the transcript.
+async function logNotes($: EngineInterface, notes: string, how: string): Promise<void> {
+  await record($, `${NOTE_EMOJI} Steer note sent ${how}: ${noteBody(notes)}`)
+}
+
+// The terminal stores `$.ui.log` rows in the transcript; the VS Code panel does not, so a notice keeps the row there.
+async function record($: EngineInterface, text: string): Promise<void> {
+  $.ui.log(text)
+  if (!isLogStored) await storeNotice($, text)
+}
+
+// A transcript row the model never reads and no surface draws (2.1.332).
+async function storeNotice($: EngineInterface, text: string): Promise<void> {
+  const refusal = await $.session.append({ message: { type: 'system', content: [{ type: 'text', text }] } }).then(
+    done => done.deny,
+    err => String(err),
+  )
+  if (refusal !== undefined) $.ui.log(`timelord: notice not stored (${refusal}): ${text}`, { to: 'debug' })
+}
+
+// A note appended to a running main loop waits in memory for its next request: a process that ends first drops it.
+async function markInflight($: EngineInterface, text: string): Promise<void> {
+  await withInflightLock($, async () => {
+    inflightNotes.push(noteBody(text))
+    await $.fs.write(paths!.inflight, JSON.stringify({ pid, pidStart, notes: inflightNotes }))
+  })
+}
+
+async function clearInflight($: EngineInterface): Promise<void> {
+  await withInflightLock($, async () => {
+    if (inflightNotes.length === 0 || !paths) return
+    inflightNotes = []
+    await run($, ['rm', '-f', paths.inflight])
+  })
+}
+
+// One change at a time, so a removal never deletes a note recorded after it began. The record is best effort:
+// a failure must not turn a delivered note into an error.
+function withInflightLock($: EngineInterface, work: () => Promise<void>): Promise<void> {
+  const done = inflightLock.then(work)
+  inflightLock = done.catch(() => undefined)
+  return done.catch(err => $.ui.log(`timelord: inflight record not updated: ${err}`, { to: 'debug' }))
+}
+
+// Notes an earlier process appended that no request carried; the same process (a mod reload) still waits on them.
+async function reportUncarriedNotes($: EngineInterface): Promise<void> {
+  if (!(await $.fs.exists(paths!.inflight))) return
+  let saved: { pid?: number; pidStart?: string; notes?: string[] } = {}
+  try {
+    saved = JSON.parse(await $.fs.read(paths!.inflight))
+  } catch (err) {
+    $.ui.log(`timelord: unreadable ${paths!.inflight}: ${err}`, { to: 'debug' })
+  }
+  if (saved.pid === pid && saved.pidStart === pidStart) {
+    inflightNotes = saved.notes ?? []
+    return
+  }
+  await run($, ['rm', '-f', paths!.inflight])
+  for (const note of saved.notes ?? []) {
+    $.ui.toast(`Your note may not have reached Claude: the session closed before Claude's next step. ${note}`)
+    await record($, `${NOTE_EMOJI} Steer note may not have reached Claude (the session closed before its next step): ${note}`)
+  }
+}
+
+// A claimed note the engine refused goes back to the queue, so the next claim or the pending list still has it.
+async function requeueNotes($: EngineInterface, notes: string): Promise<void> {
+  const lines = notes.split('\n').slice(1) // the first line is the header
+  const requeue = notesLock.then(() => run($, ['sh', '-c', 'mkdir -p "$(dirname "$0")" && printf "%s\\n" "$@" >> "$0"', paths!.notes, ...lines]))
+  notesLock = requeue.catch(() => undefined)
+  await requeue
+  await refresh($)
+}
+
+// Hands the queue to the main conversation: for notes nobody is waiting to claim.
+async function deliverQueued($: EngineInterface): Promise<void> {
+  const notes = await claimNotes($)
+  if (notes && !(await appendToMain($, notes, true))) await requeueNotes($, notes)
+}
+
+// Without a hold there is nothing to wait for: the note joins the conversation and is read at the next request.
+async function sendLiveNote($: EngineInterface, note: string): Promise<NoteOutcome> {
+  resetDraft()
+  const isSent = await appendToMain($, `${NOTE_HEADER_LIVE}\n${note}`)
+  if (isSent) $.ui.toast('Note sent. Claude reads it at its next step.')
+  await refresh($)
+  return isSent ? 'live' : 'refused'
+}
+
+// An O_APPEND write under the notes lock, so a claim or a `timelordctl note` in between loses nothing.
+async function addNote($: EngineInterface, text: string): Promise<NoteOutcome | undefined> {
+  if (!paths || !text.trim()) return undefined
+  if (!isTurnRunning) return sendIdleNote($, text.trim())
+  const note = text.trim().replace(/\s*\n\s*/g, ' ') // one queued line per note, so each counts and discards once
+  if (flag === 'play') return sendLiveNote($, note)
+  const appendLine = 'mkdir -p "$(dirname "$0")" && printf "%s\\n" "$1" >> "$0"'
+  const notesPath = paths.notes
+  const append = notesLock.then(() => run($, ['sh', '-c', appendLine, notesPath, note]))
+  notesLock = append.catch(() => undefined)
+  await append
+  await storeNotice($, `${NOTE_EMOJI} Steer note ${NOTE_RESULT.queued}: ${note}`) // the band shows it; the transcript keeps it
+  resetDraft()
+  await refresh($)
+  return 'queued'
+}
+
+// No running turn would ever read a queued note, so it goes out as a prompt of its own.
+async function sendIdleNote($: EngineInterface, text: string): Promise<NoteOutcome> {
+  resetDraft()
+  const startsAtOnce = flag === 'stop' || flag === 'play'
+  $.ui.toast(`Claude is idle, so your note was sent as a new prompt.${startsAtOnce ? '' : ' It starts when you resume.'}`)
+  await submitOwn($, text, text)
+  await refresh($)
+  return 'prompt'
+}
+
+// Timelord's own prompts must not be taken for a message that notes could go in front of.
+// `notes` is what the band shows afterwards: a prompt Timelord sends never appears in the VS Code chat.
+async function submitOwn($: EngineInterface, text: string, notes?: string): Promise<void> {
+  ownPrompts.add(text)
+  if (notes) {
+    sentPrompt = notes
+    await record($, `${NOTE_EMOJI} Steer note sent as a new prompt: ${notes}`)
+  }
+  if (commandDepth > 0) deferredPrompts.push(text) // the engine refuses a submit from inside a command.run hook
+  else sendPrompt($, text)
+}
+
+function sendPrompt($: EngineInterface, text: string): void {
+  void $.prompt.submit({ text }).catch(async err => {
+    ownPrompts.delete(text)
+    sentPrompt = null
+    $.ui.toast(`Your prompt was not sent (${err}): ${text}`)
+    await record($, `${NOTE_EMOJI} Prompt not sent (${err}): ${text}`)
+    if (paths) await refresh($)
+  })
+}
+
+function flushPrompts($: EngineInterface): void {
+  for (const text of deferredPrompts.splice(0)) sendPrompt($, text)
+}
+
+async function toggleNote($: EngineInterface): Promise<void> {
+  isNoteOpen = !isNoteOpen
+  await $.store.set(NOTE_OPEN_KEY, isNoteOpen)
+  resetDraft()
+  await refresh($)
+  // A press leaves the focus ring on Steer, so autoFocus does not apply; a refusal only means typing starts with a click.
+  if (isNoteOpen && bandRequestId) await $.ui.focus({ requestId: bandRequestId, key: NOTE_FIELD }).catch(() => undefined)
+}
+
+async function toggleInfo($: EngineInterface): Promise<void> {
+  showInfo = !showInfo
+  await $.store.set(INFO_KEY, showInfo)
+  await refresh($)
+}
+
+async function toggleKeys($: EngineInterface): Promise<void> {
+  showKeys = !showKeys
+  await $.store.set(KEYS_KEY, showKeys)
+  await refresh($)
+}
+
+async function startFreeze($: EngineInterface, nowMs: number): Promise<boolean> {
+  const safeS = freezeWindowS(clock(nowMs), isStreaming, streamSafeS)
+  if (safeS < FREEZE_MIN_S) {
+    $.ui.toast(`Freeze did not start: ${TOO_LITTLE_TO_FREEZE} Timelord holds instead.`)
+    return false
+  }
+  const seconds = Math.min(freezeMaxS, safeS)
+  thawAtMs = nowMs + seconds * 1000
+  flag = 'freeze'
+  flagSinceMs = nowMs
+  await setHeld($, true)
+  await writeState($, nowMs)
+  const started = await helper($, 'freeze', '--session', sessionId, '--until', String(thawAtMs / 1000))
+  return started.exitCode === 0
+}
+
+async function setFlag($: EngineInterface, target: FlagId, origin: Origin): Promise<void> {
+  if (!paths || target === flag) return
+  const nowMs = await $.clock.now()
+  const previous = flag
+  flag = target // before any await, so a sweep in flight stops re-freezing
+  if (target === 'play') isPendingOpen = false
+  flagSinceMs = nowMs
+  if (previous === 'pause') await thawTools($) // first, so a stop can end the tools
+  if (target === 'stop' && isTurnRunning && mainTurnId) {
+    wasInterrupted = true
+    void $.turn.abort({ turnId: mainTurnId }).catch(err => $.ui.log(`stop failed: ${err}`))
+  }
+  if (target === 'freeze') {
+    if (!(await startFreeze($, nowMs))) await setFlag($, 'hold', 'auto-thaw')
+    return
+  }
+  thawAtMs = null
+  await setHeld($, target === 'hold' || target === 'pause')
+  if (target === 'pause') await sweepTools($)
+  if (target === 'play' && origin !== 'prompt' && wasInterrupted && !isTurnRunning) {
+    wasInterrupted = false
+    const notes = await claimNotes($)
+    await submitOwn($, notes ? `${notes}\n\nContinue.` : 'Continue.', notes && noteBody(notes))
+  }
+  // A hold that ended before any step waited on it leaves no one to claim the queue.
+  if (target === 'play' && isTurnRunning && activeHolds === 0) await deliverQueued($)
+  await refresh($)
+}
+
+async function select($: EngineInterface, target: FlagId): Promise<void> {
+  if (!CONFIRMED_FLAGS.includes(target) || target === flag) return setFlag($, target, 'band')
+  const nowMs = await $.clock.now()
+  if (armedFlag !== target || nowMs > armedUntilMs) {
+    armedFlag = target
+    armedUntilMs = nowMs + CONFIRM_MS
+    const safeS = freezeWindowS(clock(nowMs), isStreaming, streamSafeS)
+    freezeWindowSeconds = safeS < FREEZE_MIN_S ? 0 : Math.min(freezeMaxS, safeS) // 0: the second press holds instead
+    return refresh($)
+  }
+  armedFlag = null
+  armedUntilMs = 0
+  await setFlag($, target, 'band')
+}
+
+// The free window ends when the first of these caches runs out.
+function clock(nowMs: number) {
+  const lastRequestEndedAtMs = lastRequestEndByLoop.size > 0 ? Math.min(...lastRequestEndByLoop.values()) : null
+  return { nowMs, lastRequestEndedAtMs, cacheTtlS, toolEndsAtMs: [...toolEndsAtMs.values()], thawAtMs }
+}
+
+async function buildView($: EngineInterface, nowMs: number): Promise<View> {
+  const window = freeWindow(flag, clock(nowMs))
+  const noteLines = await readNoteLines($)
+  return {
+    flag, sinceMs: flagSinceMs, nowMs, windowEndsAtMs: window.endsAtMs,
+    windowTotalMs: window.endsAtMs === null ? null : Math.max(1, window.endsAtMs - flagSinceMs),
+    windowLabel: window.label, costText: costText(flag, contextTokens, window.label === 'prompt cache' && window.endsAtMs !== null && nowMs > window.endsAtMs), notes: noteLines.length, noteLines, isPendingOpen: isPendingOpen && noteLines.length > 0,
+    isTurnRunning, sentPrompt, armedFlag, armedUntilMs, freezeWindowS: freezeWindowSeconds, showInfo, showKeys, isNoteOpen, noteRows, noteDraft,
+    holdPhase: flag !== 'hold' ? null : isTurnRunning && activeHolds === 0 ? 'draining' : 'held',
+    willSendContinue: flag !== 'play' && wasInterrupted,
+    sessionShort: sessionId.slice(0, 8), problem,
+  } // fmt: skip
+}
+
+async function writeState($: EngineInterface, nowMs: number): Promise<void> {
+  const shown = await buildView($, nowMs)
+  await $.fs.write(paths!.state, JSON.stringify({ ...shown, sessionId, pid, pidStart, cwd, thawAtMs }))
+}
+
+async function refresh($: EngineInterface): Promise<void> {
+  const nowMs = await $.clock.now()
+  const shown = await buildView($, nowMs)
+  await update($, view, () => shown)
+  await $.fs.write(paths!.state, JSON.stringify({ ...shown, sessionId, pid, pidStart, cwd, thawAtMs }))
+}
+
+async function readControl($: EngineInterface): Promise<{ flag: FlagId; seq: string; by: string } | null> {
+  if (!(await $.fs.exists(paths!.control))) return null
+  try {
+    return JSON.parse(await $.fs.read(paths!.control))
+  } catch {
+    return null
+  }
+}
+
+async function tick($: EngineInterface): Promise<void> {
+  if (!paths || isTicking) return
+  isTicking = true
+  try {
+    const control = await readControl($)
+    if (control && control.seq !== lastControlSeq) {
+      lastControlSeq = control.seq
+      if (FLAGS.some(known => known.id === control.flag)) {
+        await setFlag($, control.flag, control.by === 'auto-thaw' ? 'auto-thaw' : 'remote')
+      }
+    }
+    await sweepTools($)
+    flushPrompts($)
+    if (handover && (await $.clock.now()) >= handover.untilMs) {
+      const { notes } = handover
+      handover = undefined
+      await submitOwn($, notes, noteBody(notes))
+    }
+    // A running tick means the session is not frozen: a Freeze past its thaw time lost its helper.
+    if (flag === 'freeze' && thawAtMs !== null && (await $.clock.now()) > thawAtMs + FREEZE_GRACE_MS) {
+      await setFlag($, 'hold', 'auto-thaw')
+    }
+    await refresh($)
+  } finally {
+    isTicking = false
+  }
+}
+
+function stateOf(id: FlagId): string {
+  const { emoji, name } = flagById(id)
+  return `${emoji} ${name}`
+}
+
+const NOTE_RESULT: Record<NoteOutcome, string> = {
+  prompt: 'sent as a new prompt',
+  live: 'sent; Claude reads it at its next step',
+  queued: 'queued; Claude reads it when you resume',
+  refused: 'not delivered',
+}
+const COMMAND_USAGE = 'Use /timelord play, hold, pause, freeze or stop, or /timelord steer <note>.'
+
+// `/timelord <state>` or `/timelord steer <note>`, in any casing; Freeze and Stop take the same second run as their buttons.
+async function runCommand($: EngineInterface, args: string): Promise<string> {
+  const [first = '', ...rest] = args.trim().split(/\s+/)
+  const word = first.toLowerCase()
+  if (!paths) return 'Timelord is not running in this session.'
+  if (!word) return `Timelord is on ${stateOf(flag)}. ${COMMAND_USAGE}`
+  if (word === 'steer') {
+    const note = rest.join(' ')
+    if (!note) return 'Write the note after the command: /timelord steer <note>.'
+    const outcome = (await addNote($, note)) ?? 'refused'
+    return `Steer note ${NOTE_RESULT[outcome]}: ${note}`
+  }
+  const target = rest.length === 0 ? FLAGS.find(known => known.id === word) : undefined
+  if (!target) return `Unknown state "${args.trim()}". ${COMMAND_USAGE}`
+  if (target.id === flag) return `Timelord is already on ${stateOf(target.id)}.`
+  await select($, target.id)
+  if (flag === target.id) return `Timelord is now on ${stateOf(target.id)}.`
+  if (armedFlag !== target.id) return `${target.name} did not start. Timelord is on ${stateOf(flag)}.`
+  const again = `Run /timelord ${target.id} again within ${CONFIRM_MS / 1000} s`
+  if (target.id === 'freeze' && freezeWindowSeconds === 0) return `${again} to hold: ${TOO_LITTLE_TO_FREEZE}`
+  if (target.id === 'freeze') {
+    return `${again} to freeze this whole session for up to ${formatLeft(freezeWindowSeconds * 1000)}. Thaw early: timelordctl thaw ${sessionId.slice(0, 8)}`
+  }
+  return `${again} to stop the turn now: running tools are killed and resuming costs one more request.`
+}
+
+// A prompt submitted while the command runs waits for it: the engine refuses a submit inside a command.run hook.
+async function runDeferring($: EngineInterface, args: string): Promise<string> {
+  commandDepth += 1
+  try {
+    return await runCommand($, args)
+  } finally {
+    commandDepth -= 1
+  }
+}
+
+async function setUp($: EngineInterface, sessionCwd: string, isTerminal: boolean): Promise<void> {
+  const env = await $.process.hookEnv()
+  const home = await $.env.get('HOME')
+  const dir = (await $.env.get('TIMELORD_DIR')) ?? `${home}/.claude/timelord`
+  sessionId = env.CLAUDE_CODE_SESSION_ID ?? ''
+  pid = Number(env.CLAUDE_PID)
+  cwd = sessionCwd
+  isLogStored = isTerminal
+  paths = {
+    dir, state: `${dir}/sessions/${sessionId}.json`, control: `${dir}/control/${sessionId}.json`,
+    held: `${dir}/held/${sessionId}`, notes: `${dir}/notes/${sessionId}.txt`, inflight: `${dir}/inflight/${sessionId}.json`,
+    helper: `${$.plugin.root}/bin/timelordctl.py`,
+  } // fmt: skip
+  if (Number(await $.env.get('CLAUDE_STREAM_IDLE_TIMEOUT_MS')) >= 1_800_000) streamSafeS = RAISED_STREAM_STALL_SAFE_S
+  freezeMaxS = Number(await $.env.get('TIMELORD_FREEZE_MAX_S')) || Infinity
+  ticker?.cancel()
+  flag = 'play'
+  thawAtMs = null
+  wasInterrupted = false
+  armedFlag = null
+  armedUntilMs = 0
+  isPendingOpen = false
+  handover = undefined
+  deferredPrompts.length = 0
+  sentPrompt = null
+  ownPrompts.clear()
+  inflightNotes = []
+  showInfo = (await $.store.get(INFO_KEY)) === true
+  showKeys = (await $.store.get(KEYS_KEY)) === true
+  isNoteOpen = (await $.store.get(NOTE_OPEN_KEY)) !== false // shown until the person first hides it
+  problem = null
+  pidStart = (await helper($, 'register', '--pid', String(pid))).stdout.trim()
+  await reportUncarriedNotes($)
+  await helper($, 'resume-tools', '--session', sessionId) // a reload or crash in Pause left nothing to thaw them
+  if (await $.fs.exists(paths.control)) lastControlSeq = (await readControl($))?.seq ?? ''
+  await setHeld($, false)
+  flagSinceMs = await $.clock.now()
+  await refresh($)
+  ticker = $.clock.every(TICK_MS, () => void tick($))
+}
+
+function recordUsage(usage: { input_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number; ephemeral_1h_input_tokens?: number } | null) {
+  if (!usage) return
+  contextTokens = (usage.input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0)
+  if (usage.ephemeral_1h_input_tokens !== undefined) {
+    cacheTtlS = usage.ephemeral_1h_input_tokens > 0 ? SUBSCRIPTION_CACHE_TTL_S : API_CACHE_TTL_S
+  }
+}
+
+export const register: Register = on => {
+  on('session.start', async ($, e, next) => {
+    const started = await next(e)
+    await setUp($, e.cwd, e.surface === 'terminal')
+    await $.command
+      .register({
+        name: 'timelord',
+        description: 'Set the Timelord state (play, hold, pause, freeze, stop) or steer Claude with a note',
+        argumentHint: '[play|hold|pause|freeze|stop|steer <note>]',
+        immediate: true,
+      })
+      .catch(err => $.ui.log(`/timelord is not available: ${err}`))
+    return started
+  })
+
+  on('command.run', { command: 'timelord' }, async ($, e) => ({ text: await runDeferring($, e.args), isTextDisplayOnly: true }))
+
+  on('session.end', async ($, e, next) => {
+    ticker?.cancel()
+    ticker = undefined
+    if (paths) {
+      if (flag === 'pause') {
+        flag = 'play'
+        await thawTools($)
+      }
+      await run($, ['rm', '-f', paths.state, paths.held], 2000)
+      paths = undefined
+    }
+    return next(e)
+  })
+
+  on('turn.start', async ($, e, next) => {
+    if (e.agentId === undefined) {
+      mainTurnId = e.turnId
+      isTurnRunning = true
+      wasInterrupted = false
+    }
+    return next(e)
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    flushPrompts($)
+    if (e.agentId !== undefined) lastRequestEndByLoop.delete(e.agentId)
+    if (e.agentId === undefined && e.turnId === mainTurnId) {
+      isTurnRunning = false
+      // A loop that ends stores what still waits for it (an Esc mid-tool included, seen 11-27); an error is untested.
+      if (e.reason === 'answer' || e.reason === 'aborted') await clearInflight($)
+      if (sentPrompt !== null && paths) {
+        sentPrompt = null
+        await refresh($)
+      }
+    }
+    return next(e)
+  })
+
+  // Esc keeps its default behaviour. Only Pause reacts: its paused tools are released so Esc can end them,
+  // and the session carries on as Hold.
+  on('session.stop', async ($, e, next) => {
+    if (paths && flag === 'pause') await setFlag($, 'hold', 'esc')
+    return next(e)
+  })
+
+  on('prompt.submit', async ($, e, next) => {
+    const isOwn = ownPrompts.delete(e.text)
+    // A message that was queued behind a cancelled step runs next: the notes go in front of it, in the same prompt.
+    if (handover && !isOwn && !e.command && !AUTOMATED_ORIGINS.includes(e.origin?.kind ?? '')) {
+      const { notes } = handover
+      handover = undefined
+      await logNotes($, notes, 'in front of your message')
+      return next({ ...e, text: `${notes}\n\n${e.text}` })
+    }
+    if (flag !== 'stop' || isTurnRunning || e.command) return next(e)
+    const notes = await claimNotes($)
+    wasInterrupted = false
+    await setFlag($, 'play', 'prompt')
+    if (notes) await logNotes($, notes, 'in front of your message')
+    return next(notes ? { ...e, text: `${notes}\n\n${e.text}` } : e)
+  })
+
+  on('turn.step', async function* ($, e, next) {
+    if (await isHeld($)) {
+      await holdWhileHeld($, next.signal, 'before the next request')
+      // After Esc the notes stay queued for the resume prompt.
+      const isResumed = !next.signal.aborted && flag !== 'stop'
+      const notes = isResumed ? await claimNotes($) : undefined
+      if (notes && e.agentId !== undefined) {
+        if (!(await appendToMain($, notes, true))) await requeueNotes($, notes)
+      } else if (notes) {
+        // The request is already built and cannot take a new row: cancel it unsent, resubmit with the note.
+        void $.turn.abort({ turnId: e.turnId }).catch(err => $.ui.log(`resubmit failed: ${err}`))
+        handover = { notes: handover ? `${handover.notes}\n${notes}` : notes, untilMs: (await $.clock.now()) + HANDOVER_WAIT_MS }
+        return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null }
+      }
+    }
+    if (e.agentId === undefined) await clearInflight($) // this request carries the notes appended so far
+    isStreaming = true
+    try {
+      const result = yield* next(e)
+      if (e.agentId === undefined) recordUsage(result.usage) // the estimate is for the main conversation's context
+      return result
+    } finally {
+      isStreaming = false
+      lastRequestEndByLoop.set(e.agentId ?? 'main', Date.now())
+    }
+  })
+
+  on('tool.call', async ($, e, next) => {
+    const isPaused = (flag === 'pause' || flag === 'freeze') && (await isHeld($))
+    const heldBeforeMs = isPaused ? await holdWhileHeld($, next.signal, `before ${e.tool}`, TOOL_HOLD_MAX_MS) : 0
+    // A hold that reached the tool hook's limit must not let the tool start; the gate before the next request takes over.
+    if (isPaused && !next.signal.aborted && (await isHeld($))) {
+      $.ui.log(`${stateOf(flag)} outlasted the tool hook's limit: ${e.tool} was not run`)
+      return { deny: 'Not run: the session was paused before this tool started. Run it again if it is still needed.' }
+    }
+    if (e.tool === 'Bash') toolEndsAtMs.set(e.tool_use_id, Date.now() + (e.timeout ?? BASH_DEFAULT_TIMEOUT_MS))
+    let ran
+    try {
+      ran = await next(e)
+    } finally {
+      toolEndsAtMs.delete(e.tool_use_id)
+    }
+    if (ran.deny !== undefined || !(await isHeld($))) return ran
+    await holdWhileHeld($, next.signal, `after ${e.tool}`, TOOL_HOLD_MAX_MS - heldBeforeMs)
+    if ((await isHeld($)) || next.signal.aborted || flag === 'stop') return ran
+    const notes = await claimNotes($)
+    if (!notes) return ran
+    if (e.agentId !== undefined) {
+      if (!(await appendToMain($, notes, true))) await requeueNotes($, notes)
+      return ran
+    }
+    await logNotes($, notes, 'beside the tool result')
+    return { ...ran, context: [...(ran.context ?? []), notes] }
+  })
+
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    const shown = await read($, view)
+    if (!shown || e.props.hasSurvey) return next(e)
+    const { Box, Button, Input, Progress, Text } = $.ui.resolve(e)
+    bandRequestId = e.requestId
+    const current = look(flagById(shown.flag), shown)
+    const isBlinkDim = shown.holdPhase === 'draining' && Math.floor(shown.nowMs / 1000) % 2 === 1
+    const leftMs = shown.windowEndsAtMs === null ? null : shown.windowEndsAtMs - shown.nowMs
+    const armed = shown.nowMs < shown.armedUntilMs ? shown.armedFlag : null
+    const pending =
+      shown.notes > 0 ? (
+        <Button key="pending" dimColor={shown.isPendingOpen} onPress={() => togglePending($)}>
+          {shown.showInfo ? padToEm(`${shown.notes} pending`, ACTION_EM) : `${shown.notes} pending`}
+        </Button>
+      ) : null
+    const steerButton = (
+      <Button key="addnote" hotkey={NOTE_KEY} onPress={() => toggleNote($)}>
+        {shown.showInfo ? padToEm(NOTE_LABEL, ACTION_EM) : NOTE_EMOJI}
+      </Button>
+    )
+    const noteRoom = e.props.bodyColumns - shown.noteLines.length * (NOTE_ITEM_CHROME + 2)
+    const noteWidths = noteShares(shown.noteLines.map(line => line.length), noteRoom)
+    const gap = shown.showInfo ? 0.5 : 1 // info mode needs the room to fit Steer on one row
+    const keyHint = (text: string) => (shown.showKeys ? <Text dimColor>{text}</Text> : null)
+    const status =
+      armed === 'freeze' && shown.freezeWindowS === 0 ? (
+        <Text bold>Press ❄️ again to hold: {TOO_LITTLE_TO_FREEZE}</Text>
+      ) : armed === 'freeze' ? (
+        <Text bold>
+          Press ❄️ again to freeze this whole session for up to {formatLeft(shown.freezeWindowS * 1000)}. Thaw early:
+          timelordctl thaw {shown.sessionShort}
+        </Text>
+      ) : armed === 'stop' ? (
+        <Text bold>Press ⏹️ again to stop the turn now: running tools are killed and resuming costs one more request.</Text>
+      ) : shown.showInfo ? (
+        <Text maxLines={2}>
+          <Text bold>{current.does}</Text>
+          {shown.costText ? <Text dimColor italic> {shown.costText}</Text> : null}
+          {shown.willSendContinue ? <Text dimColor italic> Play sends "Continue."</Text> : null}
+        </Text>
+      ) : null
+    const controls = (
+      <Box flexDirection="column" alignItems="flex-start" flexShrink={0}>
+        <Box flexDirection="row" flexWrap="nowrap" gap={gap}>
+          <Button key="info" plain label="ℹ️" onPress={() => toggleInfo($)} />
+          <Button key="keys" plain label="⌨️" onPress={() => toggleKeys($)} />
+        </Box>
+        {keyHint(BAND_KEYS)}
+      </Box>
+    )
+    const slider = (
+      <Box flexDirection="row" flexWrap="wrap" justifyContent="center" gap={gap}>
+        <Box key="col-softer" flexDirection="column" alignItems="center">
+          <Button key="softer" plain label="◀" onPress={() => select($, neighbour(shown.flag, -1))} />
+          {keyHint('←')}
+        </Box>
+        {FLAGS.map(flagItem => {
+          const f = look(flagItem, shown)
+          const isChosen = f.id === shown.flag
+          const isFilled = isChosen && !(f.id === 'hold' && isBlinkDim)
+          const chip = { color: isFilled ? f.chipText : undefined, backgroundColor: isFilled ? f.color : undefined, bold: isChosen }
+          const button = shown.showInfo ? (
+            <Button key={f.id} hotkey={f.key} dimColor={!isFilled} onPress={() => select($, f.id)}>
+              {f.emoji}{' '}
+              <Text {...chip}>{f.name}</Text>
+            </Button>
+          ) : (
+            <Button key={f.id} hotkey={f.key} dimColor={!isFilled} onPress={() => select($, f.id)}>
+              <Text {...chip}>{f.emoji}</Text>
+            </Button>
+          )
+          return (
+            <Box key={`col-${f.id}`} flexDirection="column" alignItems="center">
+              {button}
+              {keyHint(f.key.toUpperCase())}
+            </Box>
+          )
+        })}
+        <Box key="col-harder" flexDirection="column" alignItems="center">
+          <Button key="harder" plain label="▶" onPress={() => select($, neighbour(shown.flag, 1))} />
+          {keyHint('→')}
+        </Box>
+      </Box>
+    )
+    const steer = (
+      <Box key="col-steer" flexDirection="column" alignItems="center" flexShrink={0}>
+        {steerButton}
+        {keyHint(NOTE_KEY.toUpperCase())}
+      </Box>
+    )
+    // Info mode spreads the three groups to the band's edges, so both gaps match and Steer ends where ℹ️ begins.
+    // Compact mode gives the two ends the same room, so the slider is centered in the band.
+    const header = shown.showInfo ? (
+      <Box flexDirection="row" flexWrap="wrap" justifyContent="space-between" columnGap={gap}>
+        {controls}
+        {slider}
+        {steer}
+      </Box>
+    ) : (
+      <Box flexDirection="row" flexWrap="wrap" columnGap={gap}>
+        <Box width={0} minWidth={SIDE_COMPACT_CH} flexGrow={1}>
+          {controls}
+        </Box>
+        {slider}
+        <Box flexDirection="row" justifyContent="flex-end" width={0} minWidth={SIDE_COMPACT_CH} flexGrow={1}>
+          {steer}
+        </Box>
+      </Box>
+    )
+    return (
+      <Box flexDirection="column">
+        {header}
+        {status || pending ? (
+          <Box flexDirection="row" flexWrap="nowrap" columnGap={2}>
+            <Box flexGrow={1} flexShrink={1}>
+              {status}
+            </Box>
+            {pending ? <Box flexShrink={0}>{pending}</Box> : null}
+          </Box>
+        ) : null}
+        {shown.problem ? <Text color="red">{shown.problem}</Text> : null}
+        {shown.sentPrompt ? (
+          <Text dimColor maxLines={2}>
+            Sent as a new prompt: {shown.sentPrompt}
+          </Text>
+        ) : null}
+        {leftMs !== null && shown.windowTotalMs !== null ? (
+          <Progress
+            label={`Free window (${shown.windowLabel})`}
+            value={Math.max(0, leftMs)}
+            max={shown.windowTotalMs}
+            valueText={`${formatLeft(leftMs)} left`}
+            color={current.color}
+          />
+        ) : null}
+        {shown.isPendingOpen ? (
+          <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
+            {shown.noteLines.map((line, index) => (
+              <Box key={`note-${index}`} flexDirection="row" flexWrap="nowrap" gap={1} width={noteWidths[index]! + NOTE_ITEM_CHROME}>
+                <Button key={`discard-${index}`} label="✕" onPress={() => discardNote($, line)} />
+                <Text dimColor wrap="truncate-end">
+                  {line}
+                </Text>
+              </Box>
+            ))}
+          </Box>
+        ) : null}
+        {shown.isNoteOpen && e.surface !== 'terminal' && shown.noteDraft.length > noteRowChars(e.props.bodyColumns) ? (
+          <Text dimColor maxLines={NOTE_MAX_ROWS}>
+            {shown.noteDraft}
+          </Text>
+        ) : null}
+        {shown.isNoteOpen ? (
+          <Input
+            key={NOTE_FIELD}
+            placeholder={shown.flag === 'play' ? NOTE_PLACEHOLDER_LIVE : NOTE_PLACEHOLDER}
+            submitLabel="Send"
+            rows={shown.noteRows}
+            onInput={value => trackDraft($, value, e.props.bodyColumns)}
+            onSubmit={value => addNote($, value)}
+          />
+        ) : null}
+      </Box>
+    )
+  })
+}

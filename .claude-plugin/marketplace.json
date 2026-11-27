@@ -1,0 +1,6 @@
+{
+  "name": "claude-timelord",
+  "owner": { "name": "Carlo Contaldi" },
+  "metadata": { "description": "A Claude Code mod that pauses a session in five steps, from Hold to Freeze to Stop, so another session can go first." },
+  "plugins": [{ "name": "timelord", "source": "./" }]
+}
