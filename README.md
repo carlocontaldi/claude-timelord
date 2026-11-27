@@ -122,3 +122,7 @@ State lives in `~/.claude/timelord/` (or `TIMELORD_DIR`): `sessions/` (written b
 yet) and `frozen/` (what is paused or frozen, for the thaw).
 
 `TIMELORD_FREEZE_MAX_S` caps a Freeze's length in seconds.
+
+## License
+
+[MIT](LICENSE)

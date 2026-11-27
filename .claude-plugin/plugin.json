@@ -2,5 +2,6 @@
   "name": "timelord",
   "version": "0.1.0",
   "description": "Pause a Claude Code session in five steps, from Hold to Freeze to Stop, with notes, a free-window countdown and token-cost estimates. Linux only.",
+  "license": "MIT",
   "types": "./types/index.d.ts"
 }
