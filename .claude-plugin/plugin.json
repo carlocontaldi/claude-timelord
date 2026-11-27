@@ -2,6 +2,9 @@
   "name": "timelord",
   "version": "0.1.0",
   "description": "Pause a Claude Code session in five steps, from Hold to Freeze to Stop, with notes, a free-window countdown and token-cost estimates. Linux only.",
+  "author": { "name": "Carlo Contaldi" },
   "license": "MIT",
+  "homepage": "https://github.com/carlocontaldi",
+  "repository": "https://github.com/carlocontaldi/claude-timelord",
   "types": "./types/index.d.ts"
 }
