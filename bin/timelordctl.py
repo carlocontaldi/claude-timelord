@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Timelord for Claude Code sessions (Linux): a command line for people and the process helper of the mod."""
 
+from __future__ import annotations
+
 import argparse
 import fcntl
 import json
