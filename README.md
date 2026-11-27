@@ -200,3 +200,5 @@ For the VS Code panel, add the folder to `CLAUDE_CODE_PLUGIN_DIRS` in the `env` 
 ## License
 
 [MIT](LICENSE)
+
+Timelord is not affiliated with or endorsed by the BBC.
