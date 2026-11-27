@@ -6,5 +6,13 @@
   "license": "MIT",
   "homepage": "https://github.com/carlocontaldi",
   "repository": "https://github.com/carlocontaldi/claude-timelord",
-  "types": "./types/index.d.ts"
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "freeze_max_seconds": {
+      "type": "number",
+      "title": "Longest Freeze (seconds)",
+      "description": "Optional. Caps how long a Freeze lasts. Empty lets the free window decide: a Freeze always thaws a little before resuming would cost extra tokens.",
+      "required": false
+    }
+  }
 }

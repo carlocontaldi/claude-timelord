@@ -61,6 +61,7 @@ let contextTokens = 0
 let cacheTtlS = SUBSCRIPTION_CACHE_TTL_S
 let streamSafeS = STREAM_STALL_SAFE_S
 let freezeMaxS = Infinity
+let freezeMaxOption: number | undefined // the `freeze_max_seconds` plugin option
 let thawAtMs: number | null = null
 let armedFlag: FlagId | null = null
 let armedUntilMs = 0
@@ -576,7 +577,7 @@ async function setUp($: EngineInterface, sessionCwd: string, isTerminal: boolean
     helper: `${$.plugin.root}/bin/timelordctl.py`,
   } // fmt: skip
   if (Number(await $.env.get('CLAUDE_STREAM_IDLE_TIMEOUT_MS')) >= 1_800_000) streamSafeS = RAISED_STREAM_STALL_SAFE_S
-  freezeMaxS = Number(await $.env.get('TIMELORD_FREEZE_MAX_S')) || Infinity
+  freezeMaxS = Number(freezeMaxOption ?? (await $.env.get('TIMELORD_FREEZE_MAX_S'))) || Infinity
   ticker?.cancel()
   flag = 'play'
   thawAtMs = null
@@ -611,7 +612,8 @@ function recordUsage(usage: { input_tokens?: number; cache_read_input_tokens?: n
   }
 }
 
-export const register: Register = on => {
+export const register: Register = (on, options) => {
+  freezeMaxOption = typeof options.freeze_max_seconds === 'number' ? options.freeze_max_seconds : undefined
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     await setUp($, e.cwd, e.surface === 'terminal')

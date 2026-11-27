@@ -505,6 +505,15 @@ test('/timelord sets a state typed in any casing', async ($, on) => {
   expect((await $.command.run({ command: 'timelord', args: '' })).text).toContain('Timelord is on ▶️ Play.')
 })
 
+test('the freeze_max_seconds option caps how long a Freeze lasts', { options: { freeze_max_seconds: 30 } }, async ($, on) => {
+  fakeEngine(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+
+  const armed = await $.command.run({ command: 'timelord', args: 'freeze' })
+
+  expect(armed.text).toContain('freeze this whole session for up to 0:30')
+})
+
 test('/timelord freeze says so when the freeze helper fails', async ($, on) => {
   const engine = fakeEngine(on)
   engine.failing.add('freeze')

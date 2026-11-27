@@ -121,7 +121,8 @@ State lives in `~/.claude/timelord/` (or `TIMELORD_DIR`): `sessions/` (written b
 (requests from the command line), `held/` (the hold marker), `notes/`, `inflight/` (Play notes no request has carried
 yet) and `frozen/` (what is paused or frozen, for the thaw).
 
-`TIMELORD_FREEZE_MAX_S` caps a Freeze's length in seconds.
+The plugin option `freeze_max_seconds` caps a Freeze's length in seconds; with the option unset, the environment variable
+`TIMELORD_FREEZE_MAX_S` does.
 
 ## License
 
