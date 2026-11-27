@@ -1,5 +1,7 @@
+import contextlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -48,7 +50,10 @@ class FakeSessionTest(unittest.TestCase):
     def end_session(self, fake):
         ctl.thaw_record(SESSION, 'freeze')
         ctl.thaw_record(SESSION, 'tools')
-        subprocess.run(['pkill', '-KILL', '-P', str(fake.pid)], check=False)
+        # The whole tree: a tool shell's own child left running keeps the test run's output open for a minute.
+        for pid in ctl.descendants(fake.pid, ctl.children_by_parent()):
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
         fake.kill()
         fake.wait()
         fake.stdout.close()
