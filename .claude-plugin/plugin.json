@@ -11,7 +11,7 @@
     "freeze_max_seconds": {
       "type": "number",
       "title": "Longest Freeze (seconds)",
-      "description": "Optional. Caps how long a Freeze lasts. Empty lets the free window decide: a Freeze always thaws a little before resuming would cost extra tokens.",
+      "description": "Optional. Caps how long a Freeze lasts. Empty lets the free window decide: a Freeze then thaws a little before resuming would start to cost extra tokens.",
       "required": false
     }
   }

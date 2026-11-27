@@ -514,6 +514,15 @@ test('the freeze_max_seconds option caps how long a Freeze lasts', { options: { 
   expect(armed.text).toContain('freeze this whole session for up to 0:30')
 })
 
+test('a freeze_max_seconds of 0 or less is ignored', { options: { freeze_max_seconds: -5 } }, async ($, on) => {
+  fakeEngine(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+
+  const armed = await $.command.run({ command: 'timelord', args: 'freeze' })
+
+  expect(armed.text).toContain('freeze this whole session for up to 59:50')
+})
+
 test('/timelord freeze says so when the freeze helper fails', async ($, on) => {
   const engine = fakeEngine(on)
   engine.failing.add('freeze')

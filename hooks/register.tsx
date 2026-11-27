@@ -577,7 +577,8 @@ async function setUp($: EngineInterface, sessionCwd: string, isTerminal: boolean
     helper: `${$.plugin.root}/bin/timelordctl.py`,
   } // fmt: skip
   if (Number(await $.env.get('CLAUDE_STREAM_IDLE_TIMEOUT_MS')) >= 1_800_000) streamSafeS = RAISED_STREAM_STALL_SAFE_S
-  freezeMaxS = Number(freezeMaxOption ?? (await $.env.get('TIMELORD_FREEZE_MAX_S'))) || Infinity
+  const freezeCapS = Number(freezeMaxOption ?? (await $.env.get('TIMELORD_FREEZE_MAX_S')))
+  freezeMaxS = Number.isFinite(freezeCapS) && freezeCapS > 0 ? freezeCapS : Infinity // a cap of 0 or less would thaw at once
   ticker?.cancel()
   flag = 'play'
   thawAtMs = null
