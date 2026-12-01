@@ -163,11 +163,15 @@ class ToolShellTest(unittest.TestCase):
 
     def test_a_powershell_tool_call_is_known_by_its_launcher_on_windows(self):
         # As Claude Code 2.1.332 starts the PowerShell tool on windows-latest (seen in CI).
-        launcher = '-Command "$__claudeCodeScript = $env:CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT; Invoke-Expression -Command $__claudeCodeScript"'
-        wrapper = rf'C:\Windows\System32\cmd.exe /d /s /c ""C:\Windows\System32\chcp.com" 65001 >nul & "pwsh.exe" {launcher}'
-        self.assertTrue(ctl.is_tool_shell_line(f'"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -NoProfile {launcher}'))
+        launcher = (
+            '-Command "$__claudeCodeScript = $env:CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT; '
+            'Invoke-Expression -Command $__claudeCodeScript"'
+        )
+        pwsh = r'"C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile'
+        wrapper = rf'C:\Windows\System32\cmd.exe /d /s /c ""chcp.com" 65001 >nul & "pwsh.exe" {launcher}'
+        self.assertTrue(ctl.is_tool_shell_line(f'{pwsh} {launcher}'))
         self.assertTrue(ctl.is_tool_shell_line(wrapper))
-        self.assertFalse(ctl.is_tool_shell_line('"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -NoProfile -Command Get-Date'))
+        self.assertFalse(ctl.is_tool_shell_line(f'{pwsh} -Command Get-Date'))
 
 
 class FileWorkTest(unittest.TestCase):
