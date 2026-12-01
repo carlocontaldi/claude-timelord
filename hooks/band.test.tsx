@@ -24,7 +24,7 @@ const plain = (text?: string) => text?.replaceAll('\u00a0', '').trim()
 function viewOf(overrides: Partial<View>): View {
   return {
     flag: 'play', sinceMs: NOW, nowMs: NOW, windowEndsAtMs: null, windowTotalMs: null, windowLabel: '',
-    costText: '', notes: 0, noteLines: [], isPendingOpen: false, noteRows: 1, noteDraft: '', isTurnRunning: true, willSendContinue: false, sentPrompt: null, armedFlag: null, armedUntilMs: 0, freezeWindowS: 0, holdPhase: null,
+    costText: '', notes: 0, noteLines: [], isPendingOpen: false, noteRows: 1, noteDraft: '', isTurnRunning: true, willSendContinue: false, sentPrompt: null, armedFlag: null, armedUntilMs: 0, freezeWindowS: 0, holdPhase: null, stopPhase: null,
     showInfo: false, showKeys: false, isNoteOpen: false, sessionShort: 'abcd1234', problem: null, ...overrides,
   } // fmt: skip
 }
@@ -156,6 +156,22 @@ for (const surface of ['terminal', 'vscode'] as const) {
     }
   })
 
+  test(`compact mode puts pending left of Steer, as far from it as ℹ️ is from ⌨️, on ${surface}`, async ($, on) => {
+    on('state.get', () => ({ value: { value: viewOf({ flag: 'hold', holdPhase: 'held', notes: 2 }), version: 1 } }))
+    const ui = await $.ui.mount({ ...BAND, surface })
+    type Node = { props: Record<string, unknown>; children: Node[] }
+    const header = ((await ui.drawn()) as Node).children[0]!
+    const [left, , right] = header.children
+    const keysIn = (node: unknown): string[] =>
+      typeof node !== 'object' || node === null ? [] : [String((node as Node).props?.key), ...((node as Node).children ?? []).flatMap(keysIn)]
+    const infoRow = left!.children[0]!.children[0]!
+
+    expect(keysIn(right!).filter(key => key === 'pending' || key === 'addnote')).toEqual(['pending', 'addnote'])
+    expect(right!.props.columnGap).toBe(infoRow.props.gap)
+    expect((await ui.findAll({ key: 'pending' })).length).toBe(1)
+    await ui.unmount()
+  })
+
   test(`the header wraps by groups and keeps the pending button out of it on ${surface}`, async ($, on) => {
     on('state.get', () => ({ value: { value: viewOf({ flag: 'hold', holdPhase: 'held', notes: 2, showInfo: true }), version: 1 }}))
     const ui = await $.ui.mount({ ...BAND, surface })
@@ -197,12 +213,12 @@ for (const surface of ['terminal', 'vscode'] as const) {
 
     const compact = await $.ui.mount({ ...BAND, surface })
     expect(await compact.find({ key: 'note' })).toBeUndefined()
-    expect((await compact.find({ key: 'addnote' }))?.text).toBe('💬')
+    expect((await compact.find({ key: 'addnote' }))?.text).toBe('📨')
     await compact.unmount()
 
     shown = { ...shown, showInfo: true }
     const info = await $.ui.mount({ ...BAND, surface })
-    expect(plain((await info.find({ key: 'addnote' }))?.text)).toBe('💬 Steer')
+    expect(plain((await info.find({ key: 'addnote' }))?.text)).toBe('📨 Steer')
     await info.unmount()
   })
 

@@ -25,10 +25,10 @@ interrupt, is blunt by comparison: it ends the turn, kills running tools, and re
 | ⏳ Hold (blinking green, then ⌛ yellow) | The next model request; the current step finishes first | 0 while the prompt cache lasts (1 h on a subscription, 5 min on API billing) | None: nothing is lost |
 | ⏸️ Pause (yellow) | Running tool processes (SIGSTOP), then the next request | 0 until the tool's own timeout (Bash: 2 min by default) | Past the timeout the tool is moved to the background |
 | ❄️ Freeze (cyan) | The whole session, its panel included | 0 if the automatic thaw runs on time | Nothing in the session responds until it thaws |
-| ⏹️ Stop (red) | The turn, at once | One more request | Running tools are killed; the partial reply is kept |
+| ⏹️ Stop (blinking red, then red) | The turn, once the running step has landed; a second press stops it at once | Nothing extra; after a second press, one more request | Tools not yet started are refused; a second press cuts the reply and moves running commands to the background |
 
 Hold blinks green while the current step is still running, and turns into a yellow ⌛ once it has landed and nothing is
-running.
+running. Stop blinks red in the same way while the turn winds down, and stays red once it has ended.
 
 ## Requirements
 
@@ -62,13 +62,15 @@ panel. These keys are for the terminal: the VS Code panel (2.1.332) draws no but
 requests, so use the mouse there.
 
 `/timelord <state>` sets a state from the prompt, with the state in any casing (`/timelord HOLD`). It runs at once, even
-in the middle of a turn. Freeze and Stop need the command twice within five seconds, as their buttons need two presses;
-the first run says what will happen. `/timelord steer <note>` sends a Steer note from the prompt, also in any casing
+in the middle of a turn. Freeze needs the command twice within five seconds, as its button needs two presses; the first
+run says what will happen. `/timelord stop` ends the turn after its running step, and a second run while the turn winds
+down stops it at once, as the button does. `/timelord steer <note>` sends a Steer note from the prompt, also in any casing
 (`/timelord STEER one more thing`), and its output row repeats the note and says where it went. The command name itself
 must be lowercase: the engine finds a command by its exact name, so `/TIMELORD` goes to the model as plain text.
 
 The band has `ℹ️` and `⌨️` at the left end, the slider, and the steer button at the right end. In the compact band the
-slider is centered in the band's width. With the info shown, the three groups are spread to the band's edges: the two
+slider is centered in the band's width, and queued notes show as `N pending` left of Steer, as far from it as `⌨️` is
+from `ℹ️`; with the info shown, `N pending` ends the row under the band. With the info shown, the three groups are spread to the band's edges: the two
 gaps beside the slider are equal, and Steer ends as far from the right edge as `ℹ️` starts from the left. In the VS Code
 panel's font that needs about 650 px; on a narrower band Steer drops to a second row. The chosen state is filled and the
 others are outlines. The band always shows a countdown of the free window (the time a pause can last before resuming
@@ -78,18 +80,20 @@ state in force does and what resuming costs, with a token estimate for going pas
 under the buttons: `Ctrl · X · ⇥` at the left (Ctrl+X, then Tab), then the key of each button. The arrow keys `←` and
 `→` sit under the two arrows. Both choices start hidden and are kept between sessions.
 
-In every state, a box below the band takes a note that Claude reads mid-run. It is shown at first, and `💬` (`💬 Steer`
+In every state, a box below the band takes a note that Claude reads mid-run. It is shown at first, and `📨` (`📨 Steer`
 while the info shows) hides it and shows it again; the choice is kept between sessions. Enter sends the note, and the
-box stays for the next one. In the terminal, showing the box with `💬`, or with `M` while the band is focused, puts the
+box stays for the next one. In the terminal, showing the box with `📨`, or with `M` while the band is focused, puts the
 cursor in it. In the VS Code panel, click the box to type. This is how other agent tools use the word "steer": a message
 delivered at the next step boundary of a running turn, not held until the turn ends. In Play the note is sent at once,
 as a row in the main conversation (`$.session.append`), and Claude reads it with its next request; it arrives as a
 reminder naming Timelord, not as your own words. In the other states the note waits until you resume. A note never goes
 to a subagent: if a subagent is the one that resumes, it passes the note to the main conversation. Queued notes show as
 `N pending`; press it to list them, and `✕` discards one. A note the engine refuses is shown in a warning and a dim row
-with its text, and one that was queued stays queued. Pressing Play with no step waiting on the queue sends the queued
-notes at once. If Claude is idle when you send a note, no turn would read it, so it goes out as a new prompt and a
-warning says so. The VS Code chat does not draw a prompt that a plugin sends, so the band shows its text, dim, until the
+with its text, and one that was queued stays queued. In Play no note stays queued: pressing Play with no step waiting on
+the queue sends the queued notes at once, to the running turn or, when Claude is idle, as a new prompt, and a note that
+`timelordctl note` adds in Play goes out within about two seconds. If Claude is idle when you send a note, no turn
+would read it, so it goes out as a new prompt and a warning says so. In Stop it waits instead, and goes out with "Go
+on." when you press Play, or in front of the next message you type. The VS Code chat does not draw a prompt that a plugin sends, so the band shows its text, dim, until the
 next turn ends, and every note Timelord sends also gets a dim row in the chat; the model's own copy is kept in the
 session transcript. A prompt the engine does not accept is shown in a warning with its text. In the terminal the note
 box grows a row for each line the text wraps. The VS Code panel draws a one-line box, so a note longer than the box
@@ -123,11 +127,19 @@ an interruption. When the session starts again, each note still listed there get
   little before the free window ends (150 s in the middle of a reply, the tool's timeout during a tool, the cache
   lifetime when idle) and leaves it on Hold. With less than 25 s of free window left (a 15 s minimum plus a 10 s
   margin), Freeze does not start and the session goes on Hold; the first press says so.
-- **Stop** cancels the running turn at once, from the band or from `timelordctl`; the partial reply is kept and the
-  model goes on from where it stopped. Going back to Play sends "Continue." with any notes; typing your own prompt
-  resumes too.
+- **Stop** ends the running turn once its running step has landed, from the band, the command or `timelordctl`. A reply
+  being written finishes, and running tools finish, a running subagent included. Tools the main conversation has not
+  started yet are refused with a message that says why, and the next model request is cancelled before it is sent, so
+  nothing is cut and no tokens are spent on it. A second press while the turn winds down stops it at once: the reply
+  being written is cut and kept as it stands, and resuming costs one more request. Unlike Esc, which ends a running
+  Bash command, the second press moves it to the background, where it runs to its end (seen on 2.1.332; other tools
+  were not tried). While Stop is on, Claude makes no request: a turn that a finished background command or another
+  automated message starts is cancelled before its first request and waits for Play. Going back to Play sends "Go
+  on." with any notes, but only if a turn was stopped; a turn that answered on its own gets nothing. Typing your own
+  prompt resumes too.
 - **Esc** keeps its default behaviour and does not change the state. The one exception is Pause: Esc releases the paused
-  tools so it can end them, and the session goes on Hold.
+  tools so it can end them, and the session goes on Hold. Esc while Stop waits for the running step counts as the
+  second press, so Play still sends "Go on.".
 
 ## Configure
 
@@ -147,7 +159,7 @@ With the option unset, the environment variable `TIMELORD_FREEZE_MAX_S` sets the
 
 ```
 bin/timelordctl.py status --watch     # every session, its state and countdown, once a second
-bin/timelordctl.py set <id> hold      # play, hold, pause, freeze or stop; a remote stop cancels the turn
+bin/timelordctl.py set <id> hold      # play, hold, pause, freeze or stop; a second stop stops the turn at once
 bin/timelordctl.py note <id> "text"   # a note for the resume
 bin/timelordctl.py thaw <id>          # end a Freeze or Pause now, leaving Hold
 ```

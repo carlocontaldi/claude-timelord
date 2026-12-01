@@ -201,7 +201,7 @@ test('a note sent as a new prompt stays in the band until the next turn ends', a
   await ui.unmount()
 })
 
-test('going back to Play after a Stop shows the notes that went out with Continue', async ($, on) => {
+test('going back to Play after a Stop shows the notes that went out with Go on.', async ($, on) => {
   const engine = fakeEngine(on)
   await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
   await $.turn.start({ turnId: 'turn-1', text: 'go' })
@@ -214,7 +214,7 @@ test('going back to Play after a Stop shows the notes that went out with Continu
 
   await ui.press({ key: 'play' })
 
-  expect(engine.submitted).toEqual(['Note from the user, added while this session was paused:\ncheck the logs\n\nContinue.'])
+  expect(engine.submitted).toEqual(['Note from the user, added while this session was paused:\ncheck the logs\n\nGo on.'])
   expect((await ui.find({ type: 'Text', text: /Sent as a new prompt/ }))?.text).toBe('Sent as a new prompt: check the logs')
   await ui.unmount()
 })
@@ -362,7 +362,7 @@ test('a note the engine refuses is reported with its text', async ($, on) => {
 
   expect(engine.appended).toEqual([])
   expect(engine.toasts).toEqual(['Your note was not delivered (a policy forbids it): Note from the user, sent while you were working:\nuse staging'])
-  expect(engine.logs).toEqual(['💬 Steer note not delivered (a policy forbids it): use staging'])
+  expect(engine.logs).toEqual(['📨 Steer note not delivered (a policy forbids it): use staging'])
   await ui.unmount()
 })
 
@@ -386,7 +386,7 @@ test('the main agent reads a held note beside its tool result', async ($, on) =>
 
   expect(ran.context).toEqual(['Note from the user, added while this session was paused:\nuse staging'])
   expect(engine.appended).toEqual([])
-  expect(engine.logs).toContain('💬 Steer note sent beside the tool result: use staging')
+  expect(engine.logs).toContain('📨 Steer note sent beside the tool result: use staging')
   await ui.unmount()
 })
 
@@ -417,7 +417,7 @@ test('a note the engine refuses a subagent to hand over stays queued', async ($,
   expect(engine.appended).toEqual([])
   expect(engine.files.get(`${DIR}/notes/sess-1234.txt`)).toBe('use staging\n')
   expect(engine.toasts[0]).toContain('a policy forbids it')
-  expect(engine.logs.at(-1)).toBe('💬 Steer note not delivered (a policy forbids it), kept in the queue: use staging')
+  expect(engine.logs.at(-1)).toBe('📨 Steer note not delivered (a policy forbids it), kept in the queue: use staging')
   await ui.unmount()
 })
 
@@ -430,6 +430,70 @@ test('a note queued in Hold goes to the main conversation when Play leaves no ho
   expect(engine.appended).toEqual(['Note from the user, added while this session was paused:\nuse staging'])
   expect(engine.files.has(`${DIR}/notes/sess-1234.txt`)).toBe(false)
   expect(await ui.find({ key: 'pending' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a note added while a tool waits to start in Pause reaches Claude beside that tool result after Play', async ($, on) => {
+  const engine = fakeEngine(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  const ui = await $.ui.mount(BAND)
+  await ui.press({ key: 'pause' })
+  const call = $.tool.call({ tool: 'Bash', command: 'true', tool_use_id: 'tool-1' })
+  // The kit ends a held tool call when the band's field is typed into; the engine does not (2.1.332, tmux run).
+  await $.command.run({ command: 'timelord', args: 'steer use staging' })
+
+  await ui.press({ key: 'play' })
+  const ran = await call
+
+  expect(ran.context).toEqual(['Note from the user, added while this session was paused:\nuse staging'])
+  expect(engine.files.has(`${DIR}/notes/sess-1234.txt`)).toBe(false)
+  await ui.unmount()
+})
+
+test('a note queued in Play by timelordctl goes to the main conversation once Play has settled', async ($, on) => {
+  const engine = fakeEngine(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  engine.files.set(`${DIR}/notes/sess-1234.txt`, 'use staging\n')
+  await new Promise(resolve => setTimeout(resolve, 10))
+  expect(engine.appended).toEqual([]) // a step that Play just resumed claims its notes first
+
+  engine.clock.nowMs += 2000
+  await new Promise(resolve => setTimeout(resolve, 10))
+
+  expect(engine.appended).toEqual(['Note from the user, added while this session was paused:\nuse staging'])
+  expect(engine.files.has(`${DIR}/notes/sess-1234.txt`)).toBe(false)
+})
+
+test('notes still queued when Play is pressed with Claude idle go out as a new prompt', async ($, on) => {
+  const engine = fakeEngine(on)
+  const ui = await holdWithNote($, engine)
+  await $.session.stop({ isTurnRunning: true })
+  await $.turn.complete({ turnId: 'turn-1', reason: 'aborted', answer: '', durationMs: 5, isAborted: true })
+
+  await ui.press({ key: 'play' })
+
+  expect(engine.submitted).toEqual(['Note from the user, added while this session was paused:\nuse staging'])
+  expect(await ui.find({ key: 'pending' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a note added in Stop with Claude idle waits and goes out with Go on. at Play', async ($, on) => {
+  const engine = fakeEngine(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  const ui = await $.ui.mount(BAND)
+  await ui.press({ key: 'stop' })
+  await ui.press({ key: 'stop' })
+  await $.turn.complete({ turnId: 'turn-1', reason: 'aborted', answer: '', durationMs: 5, isAborted: true })
+
+  await ui.input({ key: 'note', text: 'use staging' })
+  expect(engine.submitted).toEqual([])
+  expect((await ui.find({ key: 'pending' }))?.text).toBe('1 pending')
+
+  await ui.press({ key: 'play' })
+  expect(engine.submitted).toEqual(['Note from the user, added while this session was paused:\nuse staging\n\nGo on.'])
   await ui.unmount()
 })
 
@@ -573,7 +637,7 @@ test('every note Timelord sends is also logged in the chat', async ($, on) => {
   await $.turn.start({ turnId: 'turn-1', text: 'go' })
   await ui.input({ key: 'note', text: 'live note' })
 
-  expect(engine.logs).toEqual(['💬 Steer note sent as a new prompt: idle note', '💬 Steer note sent to the conversation: live note'])
+  expect(engine.logs).toEqual(['📨 Steer note sent as a new prompt: idle note', '📨 Steer note sent to the conversation: live note'])
   await ui.unmount()
 })
 
@@ -584,8 +648,8 @@ test('in the VS Code panel a note row is also stored as a transcript notice', as
 
   await $.command.run({ command: 'timelord', args: 'steer use staging' })
 
-  expect(engine.logs).toEqual(['💬 Steer note sent to the conversation: use staging'])
-  expect(engine.notices).toEqual(['💬 Steer note sent to the conversation: use staging'])
+  expect(engine.logs).toEqual(['📨 Steer note sent to the conversation: use staging'])
+  expect(engine.notices).toEqual(['📨 Steer note sent to the conversation: use staging'])
 })
 
 test('in the terminal a note row is not stored twice, since the terminal keeps its log rows', async ($, on) => {
@@ -595,7 +659,7 @@ test('in the terminal a note row is not stored twice, since the terminal keeps i
 
   await $.command.run({ command: 'timelord', args: 'steer use staging' })
 
-  expect(engine.logs).toEqual(['💬 Steer note sent to the conversation: use staging'])
+  expect(engine.logs).toEqual(['📨 Steer note sent to the conversation: use staging'])
   expect(engine.notices).toEqual([])
 })
 
@@ -607,7 +671,7 @@ test('a queued note is stored as a transcript notice and adds no chat row', asyn
 
   await $.command.run({ command: 'timelord', args: 'steer use staging' })
 
-  expect(engine.notices).toEqual(['💬 Steer note queued; Claude reads it when you resume: use staging'])
+  expect(engine.notices).toEqual(['📨 Steer note queued; Claude reads it when you resume: use staging'])
   expect(engine.logs).toEqual([])
 })
 
@@ -619,7 +683,7 @@ test('a note an earlier process appended but no request carried is reported at t
   await new Promise(resolve => setTimeout(resolve, 5)) // set-up still runs after session.start resolves; ending first leaks
 
   expect(engine.toasts).toEqual(["Your note may not have reached Claude: the session closed before Claude's next step. use staging"])
-  expect(engine.logs).toEqual(['💬 Steer note may not have reached Claude (the session closed before its next step): use staging'])
+  expect(engine.logs).toEqual(['📨 Steer note may not have reached Claude (the session closed before its next step): use staging'])
   expect(engine.files.has(INFLIGHT)).toBe(false)
 })
 
@@ -858,20 +922,182 @@ test('a stored info choice is applied when a session starts', async ($, on) => {
   await ui.unmount()
 })
 
-test('Stop takes a second press, then cancels the running turn at once', async ($, on) => {
+const STOPPED_TOOL = 'Not run: the user stopped the turn before this tool started. Run it again if it is still needed.'
+
+// A main step whose request the engine would send: `sent` counts the requests that went out.
+function countedSteps(on: Parameters<TestBody>[1]) {
+  const sent = { count: 0 }
+  on('turn.step', async function* (_, e) {
+    sent.count += 1
+    return { turnId: e.turnId, index: e.index, answer: 'partial', toolUses: [], stopReason: 'end_turn', usage: null }
+  })
+  return sent
+}
+
+test('the first Stop refuses tools not yet started and cancels the next request unsent, then Play sends Go on.', async ($, on) => {
   const engine = fakeEngine(on)
+  const sent = countedSteps(on)
   await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
   await $.turn.start({ turnId: 'turn-1', text: 'go' })
   const ui = await $.ui.mount(BAND)
 
   await ui.press({ key: 'stop' })
   expect(engine.aborted).toEqual([])
-  expect(await ui.find({ type: 'Text', text: /again to stop/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Stopping after the running step/ })).toBeDefined()
+  expect((await $.tool.call({ tool: 'Bash', command: 'rm -rf build', tool_use_id: 'tool-1' })).deny).toBe(STOPPED_TOOL)
+  const result = await (async () => {
+    const steps = $.turn.step({ turnId: 'turn-1', index: 1, model: 'haiku', messageCount: 3 })
+    for (;;) {
+      const chunk = await steps.next()
+      if (chunk.done) return chunk.value
+    }
+  })()
+
+  expect(sent.count).toBe(0)
+  expect(result.answer).toBe('')
+  expect(engine.aborted).toEqual(['turn-1'])
+  await $.turn.complete({ turnId: 'turn-1', reason: 'aborted', answer: '', durationMs: 5, isAborted: true })
+  await ui.press({ key: 'play' })
+  expect(engine.submitted).toEqual(['Go on.'])
+  await ui.unmount()
+})
+
+test('a second Stop while the turn winds down cancels it at once', async ($, on) => {
+  const engine = fakeEngine(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  const ui = await $.ui.mount(BAND)
 
   await ui.press({ key: 'stop' })
+  await ui.press({ key: 'stop' })
+
   expect(engine.aborted).toEqual(['turn-1'])
   expect((await ui.find({ key: 'stop' }))?.props.dimColor).toBe(false)
   await ui.unmount()
+})
+
+test('the slider arrow on Stop does not stop the turn at once', async ($, on) => {
+  const engine = fakeEngine(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  const ui = await $.ui.mount(BAND)
+  await ui.press({ key: 'stop' })
+
+  await ui.press({ key: 'harder' })
+
+  expect(engine.aborted).toEqual([])
+  await ui.unmount()
+})
+
+test('while Stop waits, a running subagent goes on with its own tools and steps', async ($, on) => {
+  const engine = fakeEngine(on)
+  const sent = countedSteps(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await $.command.run({ command: 'timelord', args: 'stop' })
+
+  const ran = await $.tool.call({ tool: 'Bash', command: 'true', tool_use_id: 'tool-2', agentId: 'sub-1' })
+  await step($, 'sub-1')
+
+  expect(ran.deny).toBeUndefined()
+  expect(sent.count).toBe(1)
+  expect(engine.aborted).toEqual([])
+})
+
+test('a turn that answers on its own while Stop waits gets no Go on. at Play', async ($, on) => {
+  const engine = fakeEngine(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  const ui = await $.ui.mount(BAND)
+  await ui.press({ key: 'stop' })
+  await $.turn.complete({ turnId: 'turn-1', reason: 'answer', answer: 'done', durationMs: 5, isAborted: false })
+
+  await ui.press({ key: 'play' })
+
+  expect(engine.submitted).toEqual([])
+  await ui.unmount()
+})
+
+test('Stop releases a held step and cancels it unsent; its notes wait for Play', async ($, on) => {
+  const engine = fakeEngine(on)
+  const sent = countedSteps(on)
+  const ui = await holdWithNote($, engine)
+  const held = step($)
+
+  await ui.press({ key: 'stop' })
+  await held
+
+  expect(sent.count).toBe(0)
+  expect(engine.aborted).toEqual(['turn-1'])
+  await $.turn.complete({ turnId: 'turn-1', reason: 'aborted', answer: '', durationMs: 5, isAborted: true })
+  await ui.press({ key: 'play' })
+  expect(engine.submitted).toEqual(['Note from the user, added while this session was paused:\nuse staging\n\nGo on.'])
+  await ui.unmount()
+})
+
+test('a turn that starts in Stop, as a finished background task starts one, makes no request; Play sends Go on.', async ($, on) => {
+  const engine = fakeEngine(on)
+  const sent = countedSteps(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  const ui = await $.ui.mount(BAND)
+  await ui.press({ key: 'stop' })
+  await $.turn.complete({ turnId: 'turn-1', reason: 'answer', answer: 'done', durationMs: 5, isAborted: false })
+
+  await $.turn.start({ turnId: 'turn-2', text: 'Background command "tests" completed' })
+  for await (const _chunk of $.turn.step({ turnId: 'turn-2', index: 0, model: 'haiku', messageCount: 3 })) continue
+  expect(sent.count).toBe(0)
+  expect(engine.aborted).toEqual(['turn-2'])
+  await $.turn.complete({ turnId: 'turn-2', reason: 'aborted', answer: '', durationMs: 5, isAborted: true })
+
+  await ui.press({ key: 'play' })
+  expect(engine.submitted).toEqual(['Go on.'])
+  await ui.unmount()
+})
+
+test('Esc while Stop winds down counts as the stop, so Play sends Go on.', async ($, on) => {
+  const engine = fakeEngine(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  const ui = await $.ui.mount(BAND)
+  await ui.press({ key: 'stop' })
+
+  await $.session.stop({ isTurnRunning: true })
+  await $.turn.complete({ turnId: 'turn-1', reason: 'aborted', answer: '', durationMs: 5, isAborted: true })
+  await ui.press({ key: 'play' })
+
+  expect(engine.submitted).toEqual(['Go on.'])
+  await ui.unmount()
+})
+
+test('/timelord stop ends the turn after its step, and a second run stops it now', async ($, on) => {
+  const engine = fakeEngine(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+
+  const first = await $.command.run({ command: 'timelord', args: 'stop' })
+  expect(engine.aborted).toEqual([])
+  const second = await $.command.run({ command: 'timelord', args: 'STOP' })
+
+  expect(first.text).toBe('Timelord is now on ⏹️ Stop: the turn ends after its running step. Run /timelord stop again to stop it now.')
+  expect(second.text).toBe('Stopped the turn now: the reply being written is cut, running commands move to the background, and resuming costs one more request.')
+  expect(engine.aborted).toEqual(['turn-1'])
+})
+
+test('a remote stop ends the turn after its step, and a second one stops it now', async ($, on) => {
+  const engine = fakeEngine(on)
+  const control = `${DIR}/control/sess-1234.json`
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+
+  engine.files.set(control, JSON.stringify({ flag: 'stop', seq: '1', by: 'cli' }))
+  await new Promise(resolve => setTimeout(resolve, 10))
+  expect(JSON.parse(engine.files.get(STATE) ?? '{}').flag).toBe('stop')
+  expect(engine.aborted).toEqual([])
+
+  engine.files.set(control, JSON.stringify({ flag: 'stop', seq: '2', by: 'cli' }))
+  await new Promise(resolve => setTimeout(resolve, 10))
+  expect(engine.aborted).toEqual(['turn-1'])
 })
 
 test('Esc keeps its default and leaves a Hold pause as it is', async ($, on) => {

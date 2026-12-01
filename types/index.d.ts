@@ -23,6 +23,7 @@ export type View = {
   armedUntilMs: number
   freezeWindowS: number
   holdPhase: 'draining' | 'held' | null
+  stopPhase: 'draining' | 'stopped' | null
   sessionShort: string
   problem: string | null
 }
