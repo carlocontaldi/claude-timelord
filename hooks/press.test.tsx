@@ -199,23 +199,94 @@ test('the weekly window gets its own Last call at 99% while the 5-hour one is fa
   expect(engine.toasts).toContain('Last call: weekly limit at 99%. Claude is saving its work.')
 })
 
-test('the weekly window fires where it keeps the 5-hour room, once the ratio of the two is learned', async ($, on) => {
+const WEEK_RESET = '2027-01-19T08:00:00.000Z'
+const EDGE_FILE = `${DIR}/weekly-edge.json`
+const both = (fiveHour: number, weekly: number, fiveHourReset?: string) =>
+  measured(windowAt('five_hour', fiveHour, fiveHourReset), windowAt('seven_day', weekly, WEEK_RESET))
+
+test('with decimal readings the weekly window fires where it keeps the 5-hour room', async ($, on) => {
   const engine = fakeEngine(on)
-  const weekReset = '2027-01-19T08:00:00.000Z'
-  const both = (fiveHour: number, weekly: number) => measured(windowAt('five_hour', fiveHour), windowAt('seven_day', weekly, weekReset))
+  engine.store.set('weeklyRatio', { k: 6.25, span: 11, week: WEEK_RESET })
   await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
   await $.turn.start({ turnId: 'turn-1', text: 'go' })
 
-  await $.session.measure(both(50, 98.0))
-  await $.session.measure(both(60, 99.6)) // 1.6 weekly points per 10: a week holds 6.25 five-hour windows
-  await $.session.measure(both(60.5, 99.7)) // 99.7 < 100 - 1 x 0.16, floored to 99.8
+  await $.session.measure(both(60.5, 99.7)) // 99.7 < 100 - 1 / 6.25, floored to 99.8
   const at997 = [...engine.appended]
   await $.session.measure(both(61, 99.8))
 
-  expect(Math.round(Number(engine.store.get('weeklyShare')) * 1e4)).toBe(1636) // 1.8 points in 11
   expect(at997).toEqual([])
   expect(engine.appended).toHaveLength(1)
   expect(lastCall(engine).kind).toBe('seven_day')
+})
+
+test('the weekly Last call waits 4 five-hour points after the weekly reading turns 99', async ($, on) => {
+  const engine = fakeEngine(on)
+  engine.store.set('weeklyRatio', { k: 5.9, span: 11, week: WEEK_RESET })
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+
+  await $.session.measure(both(40, 98))
+  await $.session.measure(both(40, 99))
+  await $.session.measure(both(43, 99))
+  const at43 = [...engine.appended]
+  await $.session.measure(both(44, 99))
+
+  expect(at43).toEqual([])
+  expect(engine.appended).toHaveLength(1)
+  expect(lastCall(engine)).toMatchObject({ kind: 'seven_day', percentUsed: 99 })
+  expect(JSON.parse(engine.files.get(EDGE_FILE) ?? '{}')).toMatchObject({ fiveHour: 40, weekly: 99, weeklyResetsAt: WEEK_RESET })
+})
+
+test('a weekly crossing another session saw counts too', async ($, on) => {
+  const engine = fakeEngine(on)
+  engine.store.set('weeklyRatio', { k: 5.9, span: 11, week: WEEK_RESET })
+  const edge = { fiveHour: 40, weekly: 99, fiveHourResetsAt: '2027-01-15T08:00:00.000Z', weeklyResetsAt: WEEK_RESET }
+  engine.files.set(EDGE_FILE, JSON.stringify(edge))
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+
+  await $.session.measure(both(43, 99))
+  const at43 = [...engine.appended]
+  await $.session.measure(both(44, 99))
+
+  expect(at43).toEqual([])
+  expect(engine.appended).toHaveLength(1)
+})
+
+test('the weekly Last call fires at once when the 5-hour window reset after the crossing', async ($, on) => {
+  const engine = fakeEngine(on)
+  engine.store.set('weeklyRatio', { k: 5.9, span: 11, week: WEEK_RESET })
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+
+  await $.session.measure(both(40, 98))
+  await $.session.measure(both(40, 99))
+  await $.session.measure(both(1, 99, '2027-01-15T13:00:00.000Z'))
+
+  expect(engine.appended).toHaveLength(1)
+})
+
+test('the ratio of the windows is learned between weekly crossings and kept from the longest span', async ($, on) => {
+  const engine = fakeEngine(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+
+  for (const [fiveHour, weekly] of [[27, 4], [28, 5], [50, 8], [93, 15], [94, 16]]) await $.session.measure(both(fiveHour, weekly))
+  const learned = engine.store.get('weeklyRatio')
+  engine.store.set('weeklyRatio', { k: 6.2, span: 20, week: WEEK_RESET })
+  for (const [fiveHour, weekly] of [[0, 20], [1, 21], [30, 26], [31, 27]]) await $.session.measure(both(fiveHour, weekly, '2027-01-15T13:00:00.000Z'))
+
+  expect(learned).toEqual({ k: 65 / 11, span: 11, week: WEEK_RESET })
+  expect(engine.store.get('weeklyRatio')).toEqual({ k: 6.2, span: 20, week: WEEK_RESET }) // a shorter span keeps it
+})
+
+test('a new week replaces the ratio once its own span is long enough', async ($, on) => {
+  const engine = fakeEngine(on)
+  engine.store.set('weeklyRatio', { k: 6.2, span: 20, week: '2027-01-12T08:00:00.000Z' })
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+
+  for (const [fiveHour, weekly] of [[10, 1], [11, 2], [34, 5], [35, 6]]) await $.session.measure(both(fiveHour, weekly))
+
+  expect(engine.store.get('weeklyRatio')).toEqual({ k: 23 / 4, span: 4, week: WEEK_RESET })
 })
 
 test('an idle session is not told, and its next working turn is though no whole point moves', async ($, on) => {
