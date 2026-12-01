@@ -350,6 +350,32 @@ test('a note that no request has carried yet asks nothing until a turn that carr
   expect(asked).toHaveLength(1)
 })
 
+test('a Stop that cancels the request after Last call asks nothing until a request has carried the note', async ($, on) => {
+  const engine = fakeEngine(on)
+  fakeSteps(on)
+  const asked = lastCallWorld(on, 'Leave it', 'ok')
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  const ui = await $.ui.mount(BAND)
+  await $.session.measure(fiveHourAt(99))
+
+  await ui.press({ key: 'stop' })
+  await step($) // cancelled unsent: the note is in no request
+  await $.turn.complete({ turnId: 'turn-1', reason: 'aborted', answer: '', durationMs: 5, isAborted: true })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  const afterStop = asked.length
+  await ui.press({ key: 'play' })
+  await $.turn.start({ turnId: 'turn-2', text: 'Go on.' })
+  await step($)
+  await $.turn.complete({ turnId: 'turn-2', reason: 'answer', answer: 'saved', durationMs: 5, isAborted: false })
+  await until(() => lastCall(engine).choice !== 'ask')
+
+  expect(engine.aborted).toEqual(['turn-1'])
+  expect(afterStop).toBe(0)
+  expect(asked).toHaveLength(1)
+  await ui.unmount()
+})
+
 function lastCallWorld(on: Parameters<TestBody>[1], answer: string | undefined, finalText: string) {
   const asked: { question: string; options: string[] }[] = []
   on('session.messages', () => ({ value: [{ role: 'assistant', text: finalText, toolUses: [] }] }))

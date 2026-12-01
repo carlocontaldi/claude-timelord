@@ -905,10 +905,8 @@ export const register: Register = (on, options) => {
   })
 
   on('turn.step', async function* ($, e, next) {
-    if (e.agentId === undefined) {
-      mainModel = e.model
-      isLastCallRead = lastCallToAsk !== undefined // this request carries a note sent before it
-    }
+    if (e.agentId === undefined) mainModel = e.model
+    const carriesLastCall = lastCallToAsk !== undefined // a note sent before this request was built is in it
     if (await isHeld($)) {
       await holdWhileHeld($, next.signal, 'before the next request')
       // After Esc the notes stay queued for the resume prompt.
@@ -929,6 +927,7 @@ export const register: Register = (on, options) => {
       void $.turn.abort({ turnId: e.turnId }).catch(err => $.ui.log(`stop failed: ${err}`))
       return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null }
     }
+    if (e.agentId === undefined) isLastCallRead = carriesLastCall // only now is the request sure to be sent
     if (e.agentId === undefined) await clearInflight($) // this request carries the notes appended so far
     if (e.agentId === undefined) await lastCallAtStep($)
     isStreaming = true
