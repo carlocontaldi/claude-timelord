@@ -21,8 +21,10 @@ export type View = {
   sentPrompt: string | null
   armedFlag: FlagId | null
   armedUntilMs: number
+  litArrow: 'softer' | 'harder' | null
   freezeWindowS: number
   holdPhase: 'draining' | 'held' | null
+  stopPhase: 'draining' | 'stopped' | null
   sessionShort: string
   problem: string | null
 }

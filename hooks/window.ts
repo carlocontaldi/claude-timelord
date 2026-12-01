@@ -36,7 +36,7 @@ export function freezeWindowS(clock: Clock, isStreaming: boolean, streamSafeS: n
 }
 
 /** What resuming costs and risks for the flag in force; the token figures are estimates. */
-export function costText(flag: FlagId, contextTokens: number, isCacheGone = false): string {
+export function costText(flag: FlagId, contextTokens: number, isCacheGone = false, isStoppedNow = false): string {
   const context = contextTokens > 0 ? `≈${Math.round(contextTokens / 1000)}k tokens` : 'the whole context'
   switch (flag) {
     case 'play':
@@ -44,6 +44,7 @@ export function costText(flag: FlagId, contextTokens: number, isCacheGone = fals
     case 'hold':
       return `Nothing is lost. After the cache window: ${context} written again (est.).`
     case 'stop':
+      if (!isStoppedNow) return `Nothing is cut. After the cache window: ${context} written again (est.).`
       if (isCacheGone) return `Resume: +1 request, ${context} written to the cache again (est.).`
       return `Resume: +1 request, ${context} read from the cache (est.; +8% on a test reply).`
     case 'pause':

@@ -10,7 +10,7 @@ export type Flag = {
   does: string
 }
 
-// Ordered by what can be lost: the states that keep everything first, Stop (which kills tools) last.
+// Ordered by what can be lost: the states that keep everything first, Stop (which ends the turn) last.
 // Reordering this list reorders the slider.
 export const FLAGS: readonly Flag[] = [
   {
@@ -31,7 +31,7 @@ export const FLAGS: readonly Flag[] = [
   },
   {
     id: 'stop', name: 'Stop', key: 'g', emoji: '⏹️', color: 'red', chipText: 'white',
-    does: 'Stops the turn now; running tools are killed.',
+    does: 'Ends the turn after the running step; press again to stop now.',
   },
 ] // fmt: skip
 
