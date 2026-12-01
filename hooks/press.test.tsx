@@ -24,8 +24,25 @@ type Engine = {
 } // fmt: skip
 
 // Stands in for the engine and the file system: each `$` call the mod makes is answered here.
+// On Windows the engine hands `$.fs` an absolute path, so '/home/t/x' arrives as 'D:\\home\\t\\x': one key form for both.
+class Files extends Map<string, string> {
+  static key = (path: string) => path.replaceAll('\\', '/').replace(/^[A-Za-z]:(?=\/)/, '')
+  override get(path: string) {
+    return super.get(Files.key(path))
+  }
+  override set(path: string, text: string) {
+    return super.set(Files.key(path), text)
+  }
+  override has(path: string) {
+    return super.has(Files.key(path))
+  }
+  override delete(path: string) {
+    return super.delete(Files.key(path))
+  }
+}
+
 function fakeEngine(on: Parameters<TestBody>[1]): Engine {
-  const files = new Map<string, string>()
+  const files = new Files()
   const store = new Map<string, unknown>()
   const runs: string[][] = []
   const aborted: string[] = []
@@ -110,7 +127,7 @@ function fakeEngine(on: Parameters<TestBody>[1]): Engine {
   on('fs.exists', (_, e) => ({ value: files.has(e.path) }))
   on('fs.read', (_, e) => ({ value: files.get(e.path) ?? '' }))
   on('fs.write', (_, e) => {
-    if (failing.has(e.path)) throw new Error('disk full')
+    if (failing.has(Files.key(e.path))) throw new Error('disk full')
     files.set(e.path, e.text)
     return { value: undefined }
   })

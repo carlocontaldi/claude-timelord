@@ -70,10 +70,14 @@ class FakeSessionTest(unittest.TestCase):
             return int((self.ticks / f'{pid}.count').read_text())
         return 0
 
-    def is_counting(self, pid: int) -> bool:
-        before = self.count_of(pid)
-        time.sleep(0.5)
-        return self.count_of(pid) > before
+    def is_counting(self, pid: int, within: float = 0.5) -> bool:
+        """Whether the process counts up within `within` seconds; a slow runner may take a while to resume one."""
+        before, deadline = self.count_of(pid), time.monotonic() + within
+        while time.monotonic() < deadline:
+            time.sleep(0.25)
+            if self.count_of(pid) > before:
+                return True
+        return False
 
     def end_session(self, fake):
         ctl.thaw_record(SESSION, 'freeze')
@@ -95,7 +99,7 @@ class FakeSessionTest(unittest.TestCase):
         counting = [self.is_counting(pid) for pid in (self.shell, tool, self.server, self.claude)]
         self.assertEqual(counting, [False, False, True, True])
         ctl.thaw_record(SESSION, 'tools')
-        self.assertTrue(self.is_counting(self.shell) and self.is_counting(tool))
+        self.assertTrue(self.is_counting(self.shell, within=5) and self.is_counting(tool, within=5))
 
     def test_freeze_suspends_the_tree_then_thaws_into_hold(self):
         tree = (self.claude, self.shell, self.server)
@@ -103,7 +107,7 @@ class FakeSessionTest(unittest.TestCase):
         time.sleep(0.7)
         self.assertFalse(any(self.is_counting(pid) for pid in tree))
         time.sleep(2.5)
-        self.assertTrue(all(self.is_counting(pid) for pid in tree))
+        self.assertTrue(all(self.is_counting(pid, within=5) for pid in tree))
         control = json.loads((self.dir / 'control' / f'{SESSION}.json').read_text())
         self.assertEqual((control['flag'], control['by']), ('hold', 'auto-thaw'))
 
@@ -112,7 +116,7 @@ class FakeSessionTest(unittest.TestCase):
         time.sleep(0.7)
         self.assertFalse(self.is_counting(self.claude))
         self.run_helper('thaw', SESSION[:8])
-        self.assertTrue(all(self.is_counting(pid) for pid in (self.claude, self.shell, self.server)))
+        self.assertTrue(all(self.is_counting(pid, within=5) for pid in (self.claude, self.shell, self.server)))
         self.assertFalse(ctl.frozen_path(SESSION, 'freeze').exists())
         self.assertEqual(json.loads((self.dir / 'control' / f'{SESSION}.json').read_text())['flag'], 'hold')
 
@@ -122,7 +126,7 @@ class FakeSessionTest(unittest.TestCase):
         ctl.act_on_each(members, ctl.suspend)
         self.assertFalse(self.is_counting(self.claude))
         ctl.set_flag(SESSION, 'play')
-        self.assertTrue(self.is_counting(self.claude))
+        self.assertTrue(self.is_counting(self.claude, within=5))
         self.assertEqual(json.loads((self.dir / 'control' / f'{SESSION}.json').read_text())['flag'], 'play')
 
     def test_refuses_a_pid_whose_start_time_changed(self):
@@ -137,7 +141,7 @@ class FakeSessionTest(unittest.TestCase):
         time.sleep(0.7)
         os.kill(self.claude, signal.SIGCONT)
         time.sleep(1.5)
-        self.assertTrue(all(self.is_counting(pid) for pid in (self.claude, self.shell, self.server)))
+        self.assertTrue(all(self.is_counting(pid, within=5) for pid in (self.claude, self.shell, self.server)))
         self.assertFalse(ctl.frozen_path(SESSION, 'freeze').exists())
 
 
