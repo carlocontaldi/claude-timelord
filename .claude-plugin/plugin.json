@@ -6,6 +6,7 @@
   "license": "MIT",
   "homepage": "https://github.com/carlocontaldi",
   "repository": "https://github.com/carlocontaldi/claude-timelord",
+  "icon": "./.claude-plugin/icon.png",
   "types": "./types/index.d.ts",
   "userConfig": {
     "freeze_max_seconds": {

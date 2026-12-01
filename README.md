@@ -1,4 +1,7 @@
-<h1 align="center">Claude Timelord</h1>
+<h1 align="center">
+  <img src="assets/timelord-logo.png" alt="" width="120"><br>
+  Claude Timelord
+</h1>
 
 > **time·lord** · US /ˈtaɪm.lɔrd/, UK /ˈtaɪm.lɔːd/ (*TIME-lord*) · *noun*, plural *timelords*
 >
