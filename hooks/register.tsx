@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, SessionRateLimit } from 'claude-code'
 
 import type { FlagId, View } from '../types'
 import { FLAGS, HELD, BAND_KEYS, flagById, neighbour } from './flags'
@@ -7,15 +7,30 @@ import type { Flag } from './flags'
 import {
   FREEZE_MIN_S, RAISED_STREAM_STALL_SAFE_S, STREAM_STALL_SAFE_S, costText, formatLeft, freeWindow, freezeWindowS, NOTE_MAX_ROWS, emOf, noteRowsFor, noteRowChars, noteShares, padToEm,
 } from './window' // fmt: skip
+import {
+  LAST_CALL_PERCENT_DEFAULT, LEAVE_IT, SUBAGENT_NOTE, choiceOf, lastCallOptions, lastCallQuestion, limitLabel, noteFor, pathOnLastLine, weeklyPercent, zoneName,
+} from './lastcall' // fmt: skip
+import type { Choice } from './lastcall'
+
+type LastCall = {
+  sessionId: string; cwd: string; transcriptPath: string; kind: string; percentUsed: number; resetsAt: string; notedAt: number
+  model: string; choice: Choice | 'ask'; answeredAt?: number; isCacheWarm?: boolean; progressPath?: string
+}
 
 const view = atom({ plugin: 'timelord', key: 'view' } as const, null)
 
 const TICK_MS = 1000
 const WAIT_SLICE_S = 60
+const PYTHONS: readonly (readonly string[])[] = [['python3'], ['python'], ['py', '-3']]
+const PYTHON_CHECK = 'import sys; print(sys.version_info >= (3, 9))'
+const NO_PYTHON = 'Timelord needs Python 3.9 or later on the PATH, as python3, python or py.'
 const WAIT_TIMEOUT_MS = 120_000
+const FAILED_AT_ONCE_MS = 1000
 // Tool hooks have a 20-minute budget; past this the gate before the next request takes over.
 const TOOL_HOLD_MAX_MS = 18 * 60_000
 const CONFIRM_MS = 5000
+// A slider arrow is drawn active for this long after a press, then dim again at the next tick.
+const ARROW_LIT_MS = 1000
 // Freeze, which stops the whole session, takes a second press within CONFIRM_MS.
 const CONFIRMED_FLAGS: readonly FlagId[] = ['freeze']
 const FREEZE_GRACE_MS = 5000
@@ -30,6 +45,10 @@ const HANDOVER_WAIT_MS = 1000
 // A step that Play resumed claims its own notes within this; after it, the tick sends what nobody claimed.
 const PLAY_SETTLE_MS = 2000
 const RESUME_PROMPT = 'Go on.'
+// Goon resumes at the reset plus this; the cache must outlive both to make resuming here the cheap choice.
+const RESUME_AFTER_RESET_MS = 120_000
+const SHARE_KEY = 'weeklyShare'
+const SHARE_MIN_POINTS = 10
 const AUTOMATED_ORIGINS = ['task-notification', 'scheduled-trigger', 'peer']
 const KEYS_KEY = 'showKeys'
 const NOTE_OPEN_KEY = 'showNote'
@@ -51,6 +70,7 @@ type Origin = 'band' | 'remote' | 'esc' | 'prompt' | 'auto-thaw'
 type NoteOutcome = 'prompt' | 'live' | 'queued' | 'refused'
 
 let paths: Paths | undefined
+let python: readonly string[] = PYTHONS[0]!
 let sessionId = ''
 let pid = 0
 let pidStart = ''
@@ -68,10 +88,22 @@ let contextTokens = 0
 let cacheTtlS = SUBSCRIPTION_CACHE_TTL_S
 let streamSafeS = STREAM_STALL_SAFE_S
 let freezeMaxS = Infinity
+let lastCallOption: number | undefined // the `last_call_percent` plugin option
+let lastCallPercent = LAST_CALL_PERCENT_DEFAULT
+const lastCallWindows = new Set<string>() // the windows, by kind and reset time, this session was already told about
+let lastCallDir = ''
+let lastCallToAsk: LastCall | undefined // a note sent; the question waits for the main turn to end
+let isLastCallRead = false // a main request has carried the note since it was sent
+let weeklyShare: number | undefined // weekly points per 5-hour point, learned from the readings
+let shareBase: { key: string; fiveHour: number; weekly: number } | undefined // the first reading of this pair of windows
+let readingStep = 1 // 0.1 once a reading with a decimal has been seen
+let mainModel: string | undefined
 let freezeMaxOption: number | undefined // the `freeze_max_seconds` plugin option
 let thawAtMs: number | null = null
 let armedFlag: FlagId | null = null
 let armedUntilMs = 0
+let litArrow: 'softer' | 'harder' | null = null
+let litArrowUntilMs = 0
 let freezeWindowSeconds = 0
 let lastControlSeq = ''
 let problem: string | null = null
@@ -88,6 +120,7 @@ let handover: { notes: string; untilMs: number } | undefined
 let commandDepth = 0
 let isLogStored = false
 let inflightNotes: string[] = []
+let refusedQueue: string | undefined // the queue as it stood when the engine last refused it
 const deferredPrompts: string[] = []
 const ownPrompts = new Set<string>()
 let activeHolds = 0
@@ -97,13 +130,26 @@ let toolsLock: Promise<unknown> = Promise.resolve()
 let ticker: { cancel: () => void } | undefined
 const toolEndsAtMs = new Map<string, number>()
 
-async function run($: EngineInterface, argv: string[], timeoutMs = 10_000) {
+async function run($: EngineInterface, argv: readonly string[], timeoutMs = 10_000) {
   return $.process.run(argv, { timeoutMs })
 }
 
-async function helper($: EngineInterface, ...args: string[]) {
-  const done = await run($, ['python3', paths!.helper, ...args])
-  if (done.exitCode !== 0) problem = `timelordctl ${args[0]} failed: ${done.stderr.trim().slice(0, 160)}`
+// Linux has python3 where Windows has python or py; the Microsoft Store's stand-in named python3 fails the check.
+async function findPython($: EngineInterface): Promise<readonly string[] | undefined> {
+  for (const candidate of PYTHONS) {
+    const done = await run($, [...candidate, '-c', PYTHON_CHECK]).catch(() => undefined)
+    if (done?.exitCode === 0 && done.stdout.trim() === 'True') return candidate
+  }
+  return undefined
+}
+
+// The helper also does the mod's file work, so no shell or coreutils are needed on any system.
+// A Python that is not installed makes the engine reject the run: that is a failed run here, so nothing throws.
+async function helper($: EngineInterface, args: readonly string[], timeoutMs = 10_000) {
+  const done = await run($, [...python, paths!.helper, ...args], timeoutMs).catch((err: unknown) => {
+    return { exitCode: -1, stdout: '', stderr: String(err), isStdoutTruncated: false, isStderrTruncated: false }
+  })
+  if (done.exitCode !== 0 && problem !== NO_PYTHON) problem = `timelordctl ${args[0]} failed: ${done.stderr.trim().slice(0, 160)}`
   return done
 }
 
@@ -113,7 +159,7 @@ async function isHeld($: EngineInterface): Promise<boolean> {
 
 async function setHeld($: EngineInterface, isOn: boolean): Promise<void> {
   if (isOn) await $.fs.write(paths!.held, String(Date.now()))
-  else await run($, ['rm', '-f', paths!.held])
+  else await helper($, ['rm', paths!.held])
 }
 
 // One freeze or thaw at a time: a sweep that overlaps a thaw would re-freeze shells after leaving Pause.
@@ -125,24 +171,26 @@ function withToolsLock<T>(work: () => Promise<T>): Promise<T> {
 
 async function sweepTools($: EngineInterface): Promise<void> {
   await withToolsLock(async () => {
-    if (flag === 'pause') await helper($, 'pause-tools', '--session', sessionId)
+    if (flag === 'pause') await helper($, ['pause-tools', '--session', sessionId])
   })
 }
 
 async function thawTools($: EngineInterface): Promise<void> {
-  await withToolsLock(() => helper($, 'resume-tools', '--session', sessionId))
+  await withToolsLock(() => helper($, ['resume-tools', '--session', sessionId]))
 }
 
 // $.clock.sleep would spend the hook's 10 s budget; time inside $.process.run does not.
 async function holdWhileHeld($: EngineInterface, signal: AbortSignal, where: string, maxMs = Infinity): Promise<number> {
   const startedAt = await $.clock.now()
   $.ui.log(`${stateOf(flag)} ${where}`)
-  const waiter = `i=0; while [ -e "$0" ] && [ $i -lt ${WAIT_SLICE_S} ]; do sleep 1; i=$((i+1)); done`
   activeHolds += 1
   try {
     await refresh($) // Hold turns from blinking green to yellow as soon as it lands
     while (!signal.aborted && (await isHeld($)) && (await $.clock.now()) - startedAt < maxMs) {
-      await run($, ['sh', '-c', waiter, paths!.held], WAIT_TIMEOUT_MS)
+      const sliceStartedAt = await $.clock.now()
+      const waited = await helper($, ['wait-held', '--path', paths!.held, '--seconds', String(WAIT_SLICE_S)], WAIT_TIMEOUT_MS)
+      // A helper that fails at once (no Python, a missing script) would make this loop spin: the band shows why.
+      if (waited.exitCode !== 0 && (await $.clock.now()) - sliceStartedAt < FAILED_AT_ONCE_MS) break
     }
   } finally {
     activeHolds -= 1
@@ -160,9 +208,9 @@ function claimNotes($: EngineInterface): Promise<string | undefined> {
     if (!paths || !(await $.fs.exists(paths.notes))) return undefined
     isPendingOpen = false
     const claimed = `${paths.notes}.${Date.now()}.claimed`
-    await run($, ['mv', '-f', paths.notes, claimed])
+    await helper($, ['mv', paths.notes, claimed])
     const text = (await $.fs.read(claimed)).trim()
-    await run($, ['rm', '-f', claimed])
+    await helper($, ['rm', claimed])
     return text ? `${NOTE_HEADER}\n${text}` : undefined
   })
   notesLock = claim.catch(() => undefined)
@@ -185,12 +233,12 @@ async function discardNote($: EngineInterface, line: string): Promise<void> {
   const discard = notesLock.then(async () => {
     if (!paths || !(await $.fs.exists(paths.notes))) return
     const aside = `${paths.notes}.${Date.now()}.discard`
-    await run($, ['mv', '-f', paths.notes, aside])
+    await helper($, ['mv', paths.notes, aside])
     const lines = (await $.fs.read(aside)).split('\n').filter(entry => entry.trim())
-    await run($, ['rm', '-f', aside])
+    await helper($, ['rm', aside])
     const at = lines.indexOf(line)
     if (at >= 0) lines.splice(at, 1)
-    if (lines.length > 0) await run($, ['sh', '-c', 'printf "%s\\n" "$@" >> "$0"', paths.notes, ...lines])
+    if (lines.length > 0) await helper($, ['append', paths.notes, '--', ...lines])
   })
   notesLock = discard.catch(() => undefined)
   await discard
@@ -262,7 +310,7 @@ async function clearInflight($: EngineInterface): Promise<void> {
   await withInflightLock($, async () => {
     if (inflightNotes.length === 0 || !paths) return
     inflightNotes = []
-    await run($, ['rm', '-f', paths.inflight])
+    await helper($, ['rm', paths.inflight])
   })
 }
 
@@ -287,7 +335,7 @@ async function reportUncarriedNotes($: EngineInterface): Promise<void> {
     inflightNotes = saved.notes ?? []
     return
   }
-  await run($, ['rm', '-f', paths!.inflight])
+  await helper($, ['rm', paths!.inflight])
   for (const note of saved.notes ?? []) {
     $.ui.toast(`Your note may not have reached Claude: the session closed before Claude's next step. ${note}`)
     await record($, `${NOTE_EMOJI} Steer note may not have reached Claude (the session closed before its next step): ${note}`)
@@ -297,7 +345,7 @@ async function reportUncarriedNotes($: EngineInterface): Promise<void> {
 // A claimed note the engine refused goes back to the queue, so the next claim or the pending list still has it.
 async function requeueNotes($: EngineInterface, notes: string): Promise<void> {
   const lines = notes.split('\n').slice(1) // the first line is the header
-  const requeue = notesLock.then(() => run($, ['sh', '-c', 'mkdir -p "$(dirname "$0")" && printf "%s\\n" "$@" >> "$0"', paths!.notes, ...lines]))
+  const requeue = notesLock.then(() => helper($, ['append', paths!.notes, '--', ...lines]))
   notesLock = requeue.catch(() => undefined)
   await requeue
   await refresh($)
@@ -305,8 +353,11 @@ async function requeueNotes($: EngineInterface, notes: string): Promise<void> {
 
 // Hands the queue to the main conversation: for notes nobody is waiting to claim.
 async function deliverQueued($: EngineInterface): Promise<void> {
+  refusedQueue = undefined
   const notes = await claimNotes($)
-  if (notes && !(await appendToMain($, notes, true))) await requeueNotes($, notes)
+  if (!notes || (await appendToMain($, notes, true))) return
+  await requeueNotes($, notes)
+  refusedQueue = await $.fs.read(paths!.notes)
 }
 
 // Play with no step left to claim the queue: a running turn reads it at its next request, an idle one as a new prompt.
@@ -318,6 +369,82 @@ async function sendQueued($: EngineInterface): Promise<void> {
     return submitOwn($, notes ? `${notes}\n\n${RESUME_PROMPT}` : RESUME_PROMPT, notes && noteBody(notes))
   }
   if (notes) await submitOwn($, notes, noteBody(notes))
+}
+
+// Every measure is checked: one seen while idle is not flagged again for the next turn unless a whole point moves.
+async function onRateLimits($: EngineInterface, limits: readonly SessionRateLimit[], hasMoved: boolean): Promise<void> {
+  if (!paths) return
+  await learnWeeklyShare($, limits)
+  if (isTurnRunning) await sendLastCall($, limits) // first, so the note makes the next request
+  if (hasMoved) await helper($, ['append', `${paths.dir}/usage.jsonl`, '--', JSON.stringify({ at: await $.clock.now(), sessionId, limits })])
+}
+
+// Near a usage limit, any window, a working session is told to save and stop, once per window.
+async function sendLastCall($: EngineInterface, limits: readonly SessionRateLimit[]): Promise<void> {
+  const isNew = (window: SessionRateLimit) => window.resetsAt !== undefined && !lastCallWindows.has(`${window.kind}@${window.resetsAt}`)
+  const weeklyAt = weeklyPercent(lastCallPercent, weeklyShare, readingStep)
+  const near = limits.find(window => window.percentUsed >= (window.kind === 'seven_day' ? weeklyAt : lastCallPercent) && isNew(window))
+  if (!near?.resetsAt) return
+  const key = `${near.kind}@${near.resetsAt}`
+  lastCallWindows.add(key) // before the await, so a measure and a step cannot both send it
+  if (!(await appendToMain($, noteFor(mainModel)))) {
+    lastCallWindows.delete(key) // refused: tried again at the next reading
+    return
+  }
+  isLastCallRead = false
+  for (const agent of await $.agent.list().catch(() => [])) {
+    if (agent.status !== 'running') continue
+    await $.session.send({ to: { agentId: agent.id }, text: SUBAGENT_NOTE }).catch(err => $.ui.log(`timelord: ${err}`, { to: 'debug' }))
+  }
+  const transcriptPath = await $.session.info().then(info => info.transcriptPath, () => '')
+  lastCallToAsk = { sessionId, cwd, transcriptPath, kind: near.kind, percentUsed: near.percentUsed, resetsAt: near.resetsAt, notedAt: Date.now(), model: mainModel ?? '', choice: 'ask' }
+  await writeLastCall($, lastCallToAsk)
+  $.ui.toast(`Last call: ${limitLabel(near.kind)} at ${near.percentUsed}%. Claude is saving its work.`)
+}
+
+// A turn whose readings stay inside one whole point raises no measure: each main step reads them (a free call).
+async function lastCallAtStep($: EngineInterface): Promise<void> {
+  const usage = await $.session.usage().catch(() => undefined)
+  if (!paths || !usage) return
+  await learnWeeklyShare($, usage.rateLimits)
+  await sendLastCall($, usage.rateLimits)
+}
+
+// Both windows count the same usage, so their points move in a fixed ratio; 10 points of the 5-hour one measure it.
+async function learnWeeklyShare($: EngineInterface, limits: readonly SessionRateLimit[]): Promise<void> {
+  const fiveHour = limits.find(window => window.kind === 'five_hour')
+  const weekly = limits.find(window => window.kind === 'seven_day')
+  if (!fiveHour || !weekly) return
+  if (!Number.isInteger(fiveHour.percentUsed) || !Number.isInteger(weekly.percentUsed)) readingStep = 0.1
+  const key = `${fiveHour.resetsAt}|${weekly.resetsAt}`
+  if (!shareBase || shareBase.key !== key || weekly.percentUsed < shareBase.weekly) {
+    shareBase = { key, fiveHour: fiveHour.percentUsed, weekly: weekly.percentUsed }
+    return
+  }
+  const moved = fiveHour.percentUsed - shareBase.fiveHour
+  if (moved < SHARE_MIN_POINTS) return
+  const share = (weekly.percentUsed - shareBase.weekly) / moved
+  if (share === weeklyShare) return
+  weeklyShare = share
+  await $.store.set(SHARE_KEY, share)
+}
+
+async function writeLastCall($: EngineInterface, marker: LastCall): Promise<void> {
+  await $.fs.write(`${lastCallDir}/${marker.sessionId}.json`, JSON.stringify(marker))
+}
+
+// Asked once the main turn has ended; Goon reads the answer. Dismissed, or no one to ask: Leave it.
+async function askLastCall($: EngineInterface, marker: LastCall): Promise<void> {
+  const resetsAtMs = Date.parse(marker.resetsAt)
+  const reply = await $.session.messages({ last: 1 }).catch(() => [])
+  const said = Array.isArray(reply) ? (reply[0]?.text ?? '') : ''
+  const named = pathOnLastLine(said)
+  const progressPath = named && (await $.fs.exists(named)) ? named : undefined
+  const lastEndMs = lastRequestEndByLoop.get('main') ?? Date.now()
+  const isCacheWarm = resetsAtMs + RESUME_AFTER_RESET_MS < lastEndMs + cacheTtlS * 1000
+  const question = lastCallQuestion(marker.kind, resetsAtMs, Date.now(), zoneName(), progressPath !== undefined)
+  const answer = await $.ui.ask(question, { options: lastCallOptions(isCacheWarm, contextTokens), header: 'Last call' }).catch(() => LEAVE_IT)
+  await writeLastCall($, { ...marker, choice: choiceOf(answer), answeredAt: Date.now(), isCacheWarm, ...(progressPath ? { progressPath } : {}) })
 }
 
 // Without a hold there is nothing to wait for: the note joins the conversation and is read at the next request.
@@ -335,9 +462,8 @@ async function addNote($: EngineInterface, text: string): Promise<NoteOutcome | 
   if (!isTurnRunning && flag !== 'stop') return sendIdleNote($, text.trim()) // in Stop it waits for Play or your message
   const note = text.trim().replace(/\s*\n\s*/g, ' ') // one queued line per note, so each counts and discards once
   if (flag === 'play') return sendLiveNote($, note)
-  const appendLine = 'mkdir -p "$(dirname "$0")" && printf "%s\\n" "$1" >> "$0"'
   const notesPath = paths.notes
-  const append = notesLock.then(() => run($, ['sh', '-c', appendLine, notesPath, note]))
+  const append = notesLock.then(() => helper($, ['append', notesPath, '--', note])) // a note may start with "-"
   notesLock = append.catch(() => undefined)
   await append
   await storeNotice($, `${NOTE_EMOJI} Steer note ${NOTE_RESULT.queued}: ${note}`) // the band shows it; the transcript keeps it
@@ -415,7 +541,7 @@ async function startFreeze($: EngineInterface, nowMs: number): Promise<boolean> 
   flagSinceMs = nowMs
   await setHeld($, true)
   await writeState($, nowMs)
-  const started = await helper($, 'freeze', '--session', sessionId, '--until', String(thawAtMs / 1000))
+  const started = await helper($, ['freeze', '--session', sessionId, '--until', String(thawAtMs / 1000)])
   return started.exitCode === 0
 }
 
@@ -460,8 +586,11 @@ async function stopNow($: EngineInterface): Promise<void> {
 
 // An arrow at the end of the slider stays put, so it never stops a turn at once.
 async function slide($: EngineInterface, step: -1 | 1): Promise<void> {
+  litArrow = step < 0 ? 'softer' : 'harder'
+  litArrowUntilMs = (await $.clock.now()) + ARROW_LIT_MS
   const target = neighbour(flag, step)
   if (target !== flag) await select($, target)
+  else await refresh($)
 }
 
 async function select($: EngineInterface, target: FlagId): Promise<void> {
@@ -494,6 +623,7 @@ async function buildView($: EngineInterface, nowMs: number): Promise<View> {
     windowTotalMs: window.endsAtMs === null ? null : Math.max(1, window.endsAtMs - flagSinceMs),
     windowLabel: window.label, costText: costText(flag, contextTokens, window.label === 'prompt cache' && window.endsAtMs !== null && nowMs > window.endsAtMs, wasStoppedNow), notes: noteLines.length, noteLines, isPendingOpen: isPendingOpen && noteLines.length > 0,
     isTurnRunning, sentPrompt, armedFlag, armedUntilMs, freezeWindowS: freezeWindowSeconds, showInfo, showKeys, isNoteOpen, noteRows, noteDraft,
+    litArrow: nowMs < litArrowUntilMs ? litArrow : null,
     holdPhase: flag !== 'hold' ? null : isTurnRunning && activeHolds === 0 ? 'draining' : 'held',
     stopPhase: flag !== 'stop' ? null : isStopping() ? 'draining' : 'stopped',
     willSendContinue: flag !== 'play' && wasInterrupted,
@@ -538,8 +668,9 @@ async function tick($: EngineInterface): Promise<void> {
     flushPrompts($)
     // Nothing holds in Play, so a note from `timelordctl note`, or one no resumed step took, would wait for ever.
     const nowMs = await $.clock.now()
+    // A queue the engine refused waits, as a refused note always has, until it changes.
     if (flag === 'play' && activeHolds === 0 && nowMs - flagSinceMs >= PLAY_SETTLE_MS && (await $.fs.exists(paths.notes))) {
-      await sendQueued($)
+      if ((await $.fs.read(paths.notes)) !== refusedQueue) await sendQueued($)
     }
     if (handover && (await $.clock.now()) >= handover.untilMs) {
       const { notes } = handover
@@ -616,7 +747,7 @@ async function runDeferring($: EngineInterface, args: string): Promise<string> {
 
 async function setUp($: EngineInterface, sessionCwd: string, isTerminal: boolean): Promise<void> {
   const env = await $.process.hookEnv()
-  const home = await $.env.get('HOME')
+  const home = (await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME')) // Windows Python reads USERPROFILE
   const dir = (await $.env.get('TIMELORD_DIR')) ?? `${home}/.claude/timelord`
   sessionId = env.CLAUDE_CODE_SESSION_ID ?? ''
   pid = Number(env.CLAUDE_PID)
@@ -630,6 +761,15 @@ async function setUp($: EngineInterface, sessionCwd: string, isTerminal: boolean
   if (Number(await $.env.get('CLAUDE_STREAM_IDLE_TIMEOUT_MS')) >= 1_800_000) streamSafeS = RAISED_STREAM_STALL_SAFE_S
   const freezeCapS = Number(freezeMaxOption ?? (await $.env.get('TIMELORD_FREEZE_MAX_S')))
   freezeMaxS = Number.isFinite(freezeCapS) && freezeCapS > 0 ? freezeCapS : Infinity // a cap of 0 or less would thaw at once
+  const lastCallAt = Number(lastCallOption ?? (await $.env.get('TIMELORD_LAST_CALL_PERCENT')) ?? LAST_CALL_PERCENT_DEFAULT)
+  lastCallPercent = Number.isFinite(lastCallAt) && lastCallAt > 0 && lastCallAt <= 100 ? lastCallAt : Infinity // else off
+  lastCallWindows.clear()
+  lastCallToAsk = undefined
+  isLastCallRead = false
+  shareBase = undefined
+  const storedShare = await $.store.get(SHARE_KEY)
+  weeklyShare = typeof storedShare === 'number' ? storedShare : undefined
+  lastCallDir = `${(await $.env.get('CLAUDE_CONFIG_DIR')) ?? `${home}/.claude`}/last-call` // shared with Goon
   ticker?.cancel()
   flag = 'play'
   thawAtMs = null
@@ -638,6 +778,8 @@ async function setUp($: EngineInterface, sessionCwd: string, isTerminal: boolean
   wasStoppedNow = false
   armedFlag = null
   armedUntilMs = 0
+  litArrow = null
+  litArrowUntilMs = 0
   isPendingOpen = false
   handover = undefined
   deferredPrompts.length = 0
@@ -648,9 +790,12 @@ async function setUp($: EngineInterface, sessionCwd: string, isTerminal: boolean
   showKeys = (await $.store.get(KEYS_KEY)) === true
   isNoteOpen = (await $.store.get(NOTE_OPEN_KEY)) !== false // shown until the person first hides it
   problem = null
-  pidStart = (await helper($, 'register', '--pid', String(pid))).stdout.trim()
+  const found = await findPython($)
+  python = found ?? PYTHONS[0]!
+  if (!found) problem = NO_PYTHON
+  pidStart = (await helper($, ['register', '--pid', String(pid)])).stdout.trim()
   await reportUncarriedNotes($)
-  await helper($, 'resume-tools', '--session', sessionId) // a reload or crash in Pause left nothing to thaw them
+  await helper($, ['resume-tools', '--session', sessionId]) // a reload or crash in Pause left nothing to thaw them
   if (await $.fs.exists(paths.control)) lastControlSeq = (await readControl($))?.seq ?? ''
   await setHeld($, false)
   flagSinceMs = await $.clock.now()
@@ -668,6 +813,7 @@ function recordUsage(usage: { input_tokens?: number; cache_read_input_tokens?: n
 
 export const register: Register = (on, options) => {
   freezeMaxOption = typeof options.freeze_max_seconds === 'number' ? options.freeze_max_seconds : undefined
+  lastCallOption = typeof options.last_call_percent === 'number' ? options.last_call_percent : undefined
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     await setUp($, e.cwd, e.surface === 'terminal')
@@ -692,7 +838,7 @@ export const register: Register = (on, options) => {
         flag = 'play'
         await thawTools($)
       }
-      await run($, ['rm', '-f', paths.state, paths.held], 2000)
+      await helper($, ['rm', paths.state, paths.held], 2000)
       paths = undefined
     }
     return next(e)
@@ -713,8 +859,17 @@ export const register: Register = (on, options) => {
     if (e.agentId === undefined && e.turnId === mainTurnId) {
       isTurnRunning = false
       stoppingTurnId = undefined
+      refusedQueue = undefined // an idle session sends the queue as a prompt, which the engine has not refused
+      if (flag === 'play' && wasInterrupted) await sendQueued($) // Play came while the stopped turn was still closing
       // A loop that ends stores what still waits for it (an Esc mid-tool included, seen 11-27); an error is untested.
       if (e.reason === 'answer' || e.reason === 'aborted') await clearInflight($)
+      // A turn cut by the limit itself is Goon's own case. A note no request carried yet waits for the next turn.
+      const marker = lastCallToAsk
+      if (e.reason === 'error') lastCallToAsk = undefined
+      else if (marker && isLastCallRead) {
+        lastCallToAsk = undefined
+        void askLastCall($, marker).catch(err => $.ui.log(`timelord: ${err}`, { to: 'debug' }))
+      }
       if (sentPrompt !== null && paths) {
         sentPrompt = null
         await refresh($)
@@ -750,6 +905,10 @@ export const register: Register = (on, options) => {
   })
 
   on('turn.step', async function* ($, e, next) {
+    if (e.agentId === undefined) {
+      mainModel = e.model
+      isLastCallRead = lastCallToAsk !== undefined // this request carries a note sent before it
+    }
     if (await isHeld($)) {
       await holdWhileHeld($, next.signal, 'before the next request')
       // After Esc the notes stay queued for the resume prompt.
@@ -771,6 +930,7 @@ export const register: Register = (on, options) => {
       return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null }
     }
     if (e.agentId === undefined) await clearInflight($) // this request carries the notes appended so far
+    if (e.agentId === undefined) await lastCallAtStep($)
     isStreaming = true
     try {
       const result = yield* next(e)
@@ -791,7 +951,7 @@ export const register: Register = (on, options) => {
       return { deny: 'Not run: the session was paused before this tool started. Run it again if it is still needed.' }
     }
     if (e.agentId === undefined && flag === 'stop') return { deny: STOPPED_TOOL } // a subagent's run goes on
-    if (e.tool === 'Bash') toolEndsAtMs.set(e.tool_use_id, Date.now() + (e.timeout ?? BASH_DEFAULT_TIMEOUT_MS))
+    if (e.tool === 'Bash' || e.tool === 'PowerShell') toolEndsAtMs.set(e.tool_use_id, Date.now() + (e.timeout ?? BASH_DEFAULT_TIMEOUT_MS))
     let ran
     try {
       ran = await next(e)
@@ -813,6 +973,12 @@ export const register: Register = (on, options) => {
     return { ...ran, context: [...(ran.context ?? []), notes] }
   })
 
+  // The rate-limit windows come from the headers of responses the session gets anyway: no request of its own.
+  on('session.measure', async ($, e, next) => {
+    await onRateLimits($, e.rateLimits, e.changed.includes('rateLimits'))
+    return next(e)
+  })
+
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const shown = await read($, view)
     if (!shown || e.props.hasSurvey) return next(e)
@@ -830,7 +996,7 @@ export const register: Register = (on, options) => {
         </Button>
       ) : null
     const steerButton = (
-      <Button key="addnote" hotkey={NOTE_KEY} onPress={() => toggleNote($)}>
+      <Button key="addnote" hotkey={NOTE_KEY} dimColor={!shown.isNoteOpen} onPress={() => toggleNote($)}>
         {shown.showInfo ? padToEm(NOTE_LABEL, ACTION_EM) : NOTE_EMOJI}
       </Button>
     )
@@ -858,8 +1024,8 @@ export const register: Register = (on, options) => {
     const controls = (
       <Box flexDirection="column" alignItems="flex-start" flexShrink={0}>
         <Box flexDirection="row" flexWrap="nowrap" gap={gap}>
-          <Button key="info" plain label="ℹ️" onPress={() => toggleInfo($)} />
-          <Button key="keys" plain label="⌨️" onPress={() => toggleKeys($)} />
+          <Button key="info" plain label="ℹ️" dimColor={!shown.showInfo} onPress={() => toggleInfo($)} />
+          <Button key="keys" plain label="⌨️" dimColor={!shown.showKeys} onPress={() => toggleKeys($)} />
         </Box>
         {keyHint(BAND_KEYS)}
       </Box>
@@ -867,7 +1033,7 @@ export const register: Register = (on, options) => {
     const slider = (
       <Box flexDirection="row" flexWrap="wrap" justifyContent="center" gap={gap}>
         <Box key="col-softer" flexDirection="column" alignItems="center">
-          <Button key="softer" plain label="◀" onPress={() => slide($, -1)} />
+          <Button key="softer" plain label="◀" dimColor={shown.litArrow !== 'softer'} onPress={() => slide($, -1)} />
           {keyHint('←')}
         </Box>
         {FLAGS.map(flagItem => {
@@ -893,7 +1059,7 @@ export const register: Register = (on, options) => {
           )
         })}
         <Box key="col-harder" flexDirection="column" alignItems="center">
-          <Button key="harder" plain label="▶" onPress={() => slide($, 1)} />
+          <Button key="harder" plain label="▶" dimColor={shown.litArrow !== 'harder'} onPress={() => slide($, 1)} />
           {keyHint('→')}
         </Box>
       </Box>

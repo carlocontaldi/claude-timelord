@@ -11,11 +11,20 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-24.04 # Linux only: timelordctl reads /proc and signals processes
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15 # a hung test must not hold the build for the default six hours
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ['3.9', '3.13']
+        include:
+          - os: ubuntu-24.04 # setup-python has no 3.9 build for newer images
+            python-version: '3.9'
+          - os: ubuntu-24.04
+            python-version: '3.13'
+          - os: windows-latest
+            python-version: '3.9'
+          - os: windows-latest
+            python-version: '3.13'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -35,20 +44,28 @@ jobs:
       - run: ruff format --check .
 
   plugin:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     continue-on-error: ${{ matrix.claude-code == 'latest' }} # a newer build may break it before a release: informational
     strategy:
+      fail-fast: false
       matrix:
+        os: [ubuntu-latest, windows-latest]
         claude-code: ['2.1.332', 'latest'] # the build Timelord was written and tested on, the newest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
       - run: npm install --global @anthropic-ai/claude-code@${{ matrix.claude-code }}
       - run: claude plugin validate .
       - run: claude plugin test .
+      - run: python tests/e2e_pause.py Bash # a real claude, a fake API: Pause stops the tool's processes, Play resumes them
+      - if: runner.os == 'Windows'
+        run: python tests/e2e_pause.py PowerShell
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')

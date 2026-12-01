@@ -1,7 +1,7 @@
 {
   "name": "timelord",
   "version": "0.1.0",
-  "description": "Pause a Claude Code session in five steps, from Hold to Freeze to Stop, with notes, a free-window countdown and token-cost estimates. Linux only.",
+  "description": "Pause a Claude Code session in five steps, from Hold to Freeze to Stop, with notes, a free-window countdown and token-cost estimates. Linux and Windows.",
   "author": { "name": "Carlo Contaldi" },
   "license": "MIT",
   "homepage": "https://github.com/carlocontaldi",
@@ -13,6 +13,13 @@
       "type": "number",
       "title": "Longest Freeze (seconds)",
       "description": "Optional. Caps how long a Freeze lasts. Empty lets the free window decide: a Freeze then thaws a little before resuming would start to cost extra tokens.",
+      "required": false
+    },
+    "last_call_percent": {
+      "type": "number",
+      "title": "Last call at (%)",
+      "description": "When a usage limit (5-hour or weekly) reaches this percentage, Timelord tells a working session to save its progress and stop, then asks what to do at the reset. 0 turns it off.",
+      "default": 99,
       "required": false
     }
   }

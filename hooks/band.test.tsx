@@ -25,7 +25,7 @@ function viewOf(overrides: Partial<View>): View {
   return {
     flag: 'play', sinceMs: NOW, nowMs: NOW, windowEndsAtMs: null, windowTotalMs: null, windowLabel: '',
     costText: '', notes: 0, noteLines: [], isPendingOpen: false, noteRows: 1, noteDraft: '', isTurnRunning: true, willSendContinue: false, sentPrompt: null, armedFlag: null, armedUntilMs: 0, freezeWindowS: 0, holdPhase: null, stopPhase: null,
-    showInfo: false, showKeys: false, isNoteOpen: false, sessionShort: 'abcd1234', problem: null, ...overrides,
+    showInfo: false, showKeys: false, isNoteOpen: false, litArrow: null, sessionShort: 'abcd1234', problem: null, ...overrides,
   } // fmt: skip
 }
 
@@ -62,7 +62,24 @@ for (const surface of ['terminal', 'vscode'] as const) {
     const ui = await $.ui.mount({ ...BAND, surface })
 
     const dim = Object.fromEntries((await ui.findAll({ type: 'Button' })).map(button => [button.key, button.props.dimColor === true]))
-    expect(dim).toEqual({ softer: false, play: true, hold: true, pause: false, freeze: true, stop: true, harder: false, info: false, keys: false, addnote: false })
+    expect(dim).toEqual({ softer: true, play: true, hold: true, pause: false, freeze: true, stop: true, harder: true, info: true, keys: true, addnote: true })
+    await ui.unmount()
+  })
+
+  test(`info, keys and Steer are filled while on on ${surface}`, async ($, on) => {
+    on('state.get', () => ({ value: { value: viewOf({ showInfo: true, showKeys: true, isNoteOpen: true }), version: 1 } }))
+    const ui = await $.ui.mount({ ...BAND, surface })
+
+    const dim = Object.fromEntries((await ui.findAll({ type: 'Button' })).map(button => [button.key, button.props.dimColor === true]))
+    expect([dim.info, dim.keys, dim.addnote]).toEqual([false, false, false])
+    await ui.unmount()
+  })
+
+  test(`a pressed arrow is filled, the other stays dim on ${surface}`, async ($, on) => {
+    on('state.get', () => ({ value: { value: viewOf({ litArrow: 'harder' }), version: 1 } }))
+    const ui = await $.ui.mount({ ...BAND, surface })
+
+    expect([(await ui.find({ key: 'softer' }))?.props.dimColor, (await ui.find({ key: 'harder' }))?.props.dimColor]).toEqual([true, false])
     await ui.unmount()
   })
 
