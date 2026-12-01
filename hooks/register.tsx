@@ -8,9 +8,9 @@ import {
   FREEZE_MIN_S, RAISED_STREAM_STALL_SAFE_S, STREAM_STALL_SAFE_S, costText, formatLeft, freeWindow, freezeWindowS, NOTE_MAX_ROWS, emOf, noteRowsFor, noteRowChars, noteShares, padToEm,
 } from './window' // fmt: skip
 import {
-  LAST_CALL_PERCENT_DEFAULT, LEAVE_IT, SUBAGENT_NOTE, choiceOf, lastCallOptions, lastCallQuestion, limitLabel, noteFor, pathOnLastLine, weeklyPercent, zoneName,
+  LAST_CALL_PERCENT_DEFAULT, LEAVE_IT, SUBAGENT_NOTE, choiceOf, isSameWindows, isTightEdge, isWeeklyDue, lastCallOptions, lastCallQuestion, limitLabel, noteFor, pathOnLastLine, ratioBetween, weeklyPercent, zoneName,
 } from './lastcall' // fmt: skip
-import type { Choice } from './lastcall'
+import type { Choice, Reading } from './lastcall'
 
 type LastCall = {
   sessionId: string; cwd: string; transcriptPath: string; kind: string; percentUsed: number; resetsAt: string; notedAt: number
@@ -47,8 +47,9 @@ const PLAY_SETTLE_MS = 2000
 const RESUME_PROMPT = 'Go on.'
 // Goon resumes at the reset plus this; the cache must outlive both to make resuming here the cheap choice.
 const RESUME_AFTER_RESET_MS = 120_000
-const SHARE_KEY = 'weeklyShare'
-const SHARE_MIN_POINTS = 10
+const RATIO_KEY = 'weeklyRatio'
+const EDGE_FILE = 'weekly-edge.json' // shared by every session on this machine
+const RATIO_MIN_SPAN = 4 // weekly points between two crossings before the ratio is trusted
 const AUTOMATED_ORIGINS = ['task-notification', 'scheduled-trigger', 'peer']
 const KEYS_KEY = 'showKeys'
 const NOTE_OPEN_KEY = 'showNote'
@@ -82,7 +83,7 @@ let isTurnRunning = false
 let wasInterrupted = false
 let stoppingTurnId: string | undefined // the main turn a first Stop ends at its next step
 let wasStoppedNow = false
-let isStreaming = false
+let openStreams = 0 // main and subagent requests overlap, so a count, not a flag
 const lastRequestEndByLoop = new Map<string, number>() // main's and each running subagent's
 let contextTokens = 0
 let cacheTtlS = SUBSCRIPTION_CACHE_TTL_S
@@ -94,8 +95,11 @@ const lastCallWindows = new Set<string>() // the windows, by kind and reset time
 let lastCallDir = ''
 let lastCallToAsk: LastCall | undefined // a note sent; the question waits for the main turn to end
 let isLastCallRead = false // a main request has carried the note since it was sent
-let weeklyShare: number | undefined // weekly points per 5-hour point, learned from the readings
-let shareBase: { key: string; fiveHour: number; weekly: number } | undefined // the first reading of this pair of windows
+type Ratio = { k: number; span: number; week: string } // 5-hour points per weekly point (a lower bound), over `span`
+let ratio: Ratio | undefined
+let lastReading: Reading | undefined
+let firstCrossing: Reading | undefined // the first weekly crossing seen in this pair of windows
+let weeklyEdge: Reading | undefined // the weekly crossing to the Last call percentage
 let readingStep = 1 // 0.1 once a reading with a decimal has been seen
 let mainModel: string | undefined
 let freezeMaxOption: number | undefined // the `freeze_max_seconds` plugin option
@@ -374,7 +378,7 @@ async function sendQueued($: EngineInterface): Promise<void> {
 // Every measure is checked: one seen while idle is not flagged again for the next turn unless a whole point moves.
 async function onRateLimits($: EngineInterface, limits: readonly SessionRateLimit[], hasMoved: boolean): Promise<void> {
   if (!paths) return
-  await learnWeeklyShare($, limits)
+  await learnFromReading($, limits)
   if (isTurnRunning) await sendLastCall($, limits) // first, so the note makes the next request
   if (hasMoved) await helper($, ['append', `${paths.dir}/usage.jsonl`, '--', JSON.stringify({ at: await $.clock.now(), sessionId, limits })])
 }
@@ -382,8 +386,8 @@ async function onRateLimits($: EngineInterface, limits: readonly SessionRateLimi
 // Near a usage limit, any window, a working session is told to save and stop, once per window.
 async function sendLastCall($: EngineInterface, limits: readonly SessionRateLimit[]): Promise<void> {
   const isNew = (window: SessionRateLimit) => window.resetsAt !== undefined && !lastCallWindows.has(`${window.kind}@${window.resetsAt}`)
-  const weeklyAt = weeklyPercent(lastCallPercent, weeklyShare, readingStep)
-  const near = limits.find(window => window.percentUsed >= (window.kind === 'seven_day' ? weeklyAt : lastCallPercent) && isNew(window))
+  const isWeeklyDueNow = await isWeeklyNear($, limits)
+  const near = limits.find(window => (window.kind === 'seven_day' ? isWeeklyDueNow : window.percentUsed >= lastCallPercent) && isNew(window))
   if (!near?.resetsAt) return
   const key = `${near.kind}@${near.resetsAt}`
   lastCallWindows.add(key) // before the await, so a measure and a step cannot both send it
@@ -406,27 +410,63 @@ async function sendLastCall($: EngineInterface, limits: readonly SessionRateLimi
 async function lastCallAtStep($: EngineInterface): Promise<void> {
   const usage = await $.session.usage().catch(() => undefined)
   if (!paths || !usage) return
-  await learnWeeklyShare($, usage.rateLimits)
+  await learnFromReading($, usage.rateLimits)
   await sendLastCall($, usage.rateLimits)
 }
 
-// Both windows count the same usage, so their points move in a fixed ratio; 10 points of the 5-hour one measure it.
-async function learnWeeklyShare($: EngineInterface, limits: readonly SessionRateLimit[]): Promise<void> {
-  const fiveHour = limits.find(window => window.kind === 'five_hour')
-  const weekly = limits.find(window => window.kind === 'seven_day')
-  if (!fiveHour || !weekly) return
-  if (!Number.isInteger(fiveHour.percentUsed) || !Number.isInteger(weekly.percentUsed)) readingStep = 0.1
-  const key = `${fiveHour.resetsAt}|${weekly.resetsAt}`
-  if (!shareBase || shareBase.key !== key || weekly.percentUsed < shareBase.weekly) {
-    shareBase = { key, fiveHour: fiveHour.percentUsed, weekly: weekly.percentUsed }
+// Both windows count the same usage, so their points move in a fixed ratio, measured between weekly crossings.
+async function learnFromReading($: EngineInterface, limits: readonly SessionRateLimit[]): Promise<void> {
+  const now = readingOf(limits)
+  if (!now) return
+  if (!Number.isInteger(now.fiveHour) || !Number.isInteger(now.weekly)) readingStep = 0.1
+  const prev = lastReading
+  lastReading = now
+  if (!isTightEdge(prev, now, readingStep)) return
+  if (prev!.weekly < lastCallPercent && now.weekly >= lastCallPercent) {
+    weeklyEdge = now
+    await $.fs.write(`${paths!.dir}/${EDGE_FILE}`, JSON.stringify(now)).catch(err => $.ui.log(`timelord: ${err}`, { to: 'debug' }))
+  }
+  if (!firstCrossing || !isSameWindows(firstCrossing, now)) {
+    firstCrossing = now
     return
   }
-  const moved = fiveHour.percentUsed - shareBase.fiveHour
-  if (moved < SHARE_MIN_POINTS) return
-  const share = (weekly.percentUsed - shareBase.weekly) / moved
-  if (share === weeklyShare) return
-  weeklyShare = share
-  await $.store.set(SHARE_KEY, share)
+  const span = now.weekly - firstCrossing.weekly
+  if (span < RATIO_MIN_SPAN - 1e-9 || (ratio?.week === now.weeklyResetsAt && span < ratio.span)) return
+  ratio = { k: ratioBetween(firstCrossing, now, readingStep), span, week: now.weeklyResetsAt }
+  await $.store.set(RATIO_KEY, ratio)
+}
+
+function readingOf(limits: readonly SessionRateLimit[]): Reading | undefined {
+  const fiveHour = limits.find(window => window.kind === 'five_hour')
+  const weekly = limits.find(window => window.kind === 'seven_day')
+  if (!fiveHour?.resetsAt || !weekly?.resetsAt) return undefined
+  return { fiveHour: fiveHour.percentUsed, weekly: weekly.percentUsed, fiveHourResetsAt: fiveHour.resetsAt, weeklyResetsAt: weekly.resetsAt }
+}
+
+function asRatio(value: unknown): Ratio | undefined {
+  const stored = value as Partial<Ratio> | undefined
+  const isRatio = typeof stored?.k === 'number' && typeof stored.span === 'number' && typeof stored.week === 'string'
+  return isRatio ? (stored as Ratio) : undefined
+}
+
+// Whole-number readings wait from the weekly crossing; this session's own, or one another session saw.
+async function isWeeklyNear($: EngineInterface, limits: readonly SessionRateLimit[]): Promise<boolean> {
+  const now = readingOf(limits)
+  const weekly = limits.find(window => window.kind === 'seven_day')
+  if (!now) return weekly !== undefined && weekly.percentUsed >= lastCallPercent
+  if (readingStep < 1) return now.weekly >= weeklyPercent(lastCallPercent, ratio && 1 / ratio.k, readingStep)
+  if (now.weekly < lastCallPercent) return false
+  if (weeklyEdge?.weeklyResetsAt !== now.weeklyResetsAt) weeklyEdge = await readEdge($)
+  return isWeeklyDue(now, lastCallPercent, weeklyEdge, ratio?.k)
+}
+
+async function readEdge($: EngineInterface): Promise<Reading | undefined> {
+  try {
+    const edge = JSON.parse(await $.fs.read(`${paths!.dir}/${EDGE_FILE}`)) as Reading
+    return typeof edge.fiveHour === 'number' && typeof edge.weeklyResetsAt === 'string' ? edge : undefined
+  } catch {
+    return undefined
+  }
 }
 
 async function writeLastCall($: EngineInterface, marker: LastCall): Promise<void> {
@@ -530,7 +570,7 @@ async function toggleKeys($: EngineInterface): Promise<void> {
 }
 
 async function startFreeze($: EngineInterface, nowMs: number): Promise<boolean> {
-  const safeS = freezeWindowS(clock(nowMs), isStreaming, streamSafeS)
+  const safeS = freezeWindowS(clock(nowMs), openStreams > 0, streamSafeS)
   if (safeS < FREEZE_MIN_S) {
     $.ui.toast(`Freeze did not start: ${TOO_LITTLE_TO_FREEZE} Timelord holds instead.`)
     return false
@@ -600,7 +640,7 @@ async function select($: EngineInterface, target: FlagId): Promise<void> {
   if (armedFlag !== target || nowMs > armedUntilMs) {
     armedFlag = target
     armedUntilMs = nowMs + CONFIRM_MS
-    const safeS = freezeWindowS(clock(nowMs), isStreaming, streamSafeS)
+    const safeS = freezeWindowS(clock(nowMs), openStreams > 0, streamSafeS)
     freezeWindowSeconds = safeS < FREEZE_MIN_S ? 0 : Math.min(freezeMaxS, safeS) // 0: the second press holds instead
     return refresh($)
   }
@@ -766,9 +806,8 @@ async function setUp($: EngineInterface, sessionCwd: string, isTerminal: boolean
   lastCallWindows.clear()
   lastCallToAsk = undefined
   isLastCallRead = false
-  shareBase = undefined
-  const storedShare = await $.store.get(SHARE_KEY)
-  weeklyShare = typeof storedShare === 'number' ? storedShare : undefined
+  lastReading = firstCrossing = weeklyEdge = undefined
+  ratio = asRatio(await $.store.get(RATIO_KEY))
   lastCallDir = `${(await $.env.get('CLAUDE_CONFIG_DIR')) ?? `${home}/.claude`}/last-call` // shared with Goon
   ticker?.cancel()
   flag = 'play'
@@ -905,10 +944,8 @@ export const register: Register = (on, options) => {
   })
 
   on('turn.step', async function* ($, e, next) {
-    if (e.agentId === undefined) {
-      mainModel = e.model
-      isLastCallRead = lastCallToAsk !== undefined // this request carries a note sent before it
-    }
+    if (e.agentId === undefined) mainModel = e.model
+    const carriesLastCall = lastCallToAsk !== undefined // a note sent before this request was built is in it
     if (await isHeld($)) {
       await holdWhileHeld($, next.signal, 'before the next request')
       // After Esc the notes stay queued for the resume prompt.
@@ -929,15 +966,16 @@ export const register: Register = (on, options) => {
       void $.turn.abort({ turnId: e.turnId }).catch(err => $.ui.log(`stop failed: ${err}`))
       return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null }
     }
+    if (e.agentId === undefined) isLastCallRead = carriesLastCall // only now is the request sure to be sent
     if (e.agentId === undefined) await clearInflight($) // this request carries the notes appended so far
     if (e.agentId === undefined) await lastCallAtStep($)
-    isStreaming = true
+    openStreams++
     try {
       const result = yield* next(e)
       if (e.agentId === undefined) recordUsage(result.usage) // the estimate is for the main conversation's context
       return result
     } finally {
-      isStreaming = false
+      openStreams--
       lastRequestEndByLoop.set(e.agentId ?? 'main', Date.now())
     }
   })

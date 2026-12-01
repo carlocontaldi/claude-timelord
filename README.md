@@ -164,10 +164,14 @@ With the option unset, the environment variable `TIMELORD_FREEZE_MAX_S` sets the
 
 When the 5-hour usage limit window reaches 99% (option *Last call at (%)*, `last_call_percent`; 0 turns it off),
 Timelord tells a session that is working to stop at a safe point and save its progress. The weekly window fires where
-it leaves the same room in tokens: a weekly point is worth several 5-hour points, so at 100 - 1 x (weekly points per
-5-hour point), rounded down to the readings' step. Timelord learns that ratio from the readings once the 5-hour window
-has moved 10 points, and keeps it between sessions; until then the weekly window fires at 99% too. For a week that
-holds 6.25 five-hour windows it fires at 99.8%. It costs no
+it leaves the same room in tokens, 1% of a 5-hour window. The readings come in whole percents, so Timelord uses the
+5-hour window as the finer meter: once the weekly reading turns 99, it waits the 5-hour points that one weekly point
+holds, less one and a margin (4 points when a week holds about 6 five-hour windows), assuming the readings round down
+so it never waits too long. The ratio is learned between the moments the weekly reading moves while the 5-hour one
+barely does, kept between sessions and replaced by a longer measure or a new week's. The weekly window fires at 99% at
+once when the ratio is not known yet, when no session on this machine saw the weekly reading turn 99 (usage on another
+machine can move it unseen), or when the 5-hour window reset since. With readings in tenths it fires at 100 - 1 / ratio,
+rounded down to a tenth. It costs no
 request: Claude Code reads the share from the headers of the responses the session gets anyway, and Timelord checks it
 whenever Claude Code reports it and before each of Claude's requests. A session that is idle is not told. Each window
 is told once per session. The note goes to the main conversation as a Steer note does in Play, worded for the model:
@@ -212,8 +216,9 @@ processes of your own user whose start time matches its record, so a reused pid 
 
 State lives in `~/.claude/timelord/` (or `TIMELORD_DIR`): `sessions/` (written by the mod each second), `control/`
 (requests from the command line), `held/` (the hold marker), `notes/`, `inflight/` (Play notes no request has carried
-yet), `frozen/` (what is paused or frozen, for the thaw) and
-`usage.jsonl` (the usage limit readings); the Last call answers are in `~/.claude/last-call/`, shared with Goon.
+yet), `frozen/` (what is paused or frozen, for the thaw) and `usage.jsonl` (the usage limit readings),
+`weekly-edge.json` (where the weekly reading turned 99); the Last call answers are in `~/.claude/last-call/`, shared
+with Goon.
 
 ## Limits
 

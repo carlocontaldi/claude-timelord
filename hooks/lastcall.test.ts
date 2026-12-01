@@ -1,6 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
-import { choiceOf, lastCallOptions, lastCallQuestion, pathOnLastLine, resetPhrase, weeklyPercent } from './lastcall'
+import { choiceOf, isTightEdge, isWeeklyDue, lastCallOptions, lastCallQuestion, pathOnLastLine, ratioBetween, resetPhrase, weeklyPercent } from './lastcall'
+import type { Reading } from './lastcall'
 
 // Local times, so the phrases hold in any time zone the tests run in.
 const NOW = new Date(2027, 0, 13, 22, 10).getTime() // a Wednesday
@@ -45,4 +46,36 @@ test('the weekly threshold leaves the room 99% leaves the 5-hour window, never l
 test('resuming here after the cache expired warns about the cost', async () => {
   expect(lastCallOptions(false, 182_400)[0]).toBe('Resume here (cache expired: costly, ≈182k tokens written again)')
   expect(lastCallOptions(true, 182_400)[0]).toBe('Resume here (cache still warm: cheapest)')
+})
+
+const reading = (fiveHour: number, weekly: number, fiveHourResetsAt = 'h1', weeklyResetsAt = 'w1'): Reading => ({
+  fiveHour, weekly, fiveHourResetsAt, weeklyResetsAt,
+}) // fmt: skip
+
+test('a weekly crossing counts only when the weekly reading moved one step and the 5-hour one at most one', async () => {
+  expect(isTightEdge(reading(40, 98), reading(41, 99), 1)).toBe(true)
+  expect(isTightEdge(reading(40, 98), reading(42, 99), 1)).toBe(false) // usage this box did not see
+  expect(isTightEdge(reading(40, 97), reading(40, 99), 1)).toBe(false)
+  expect(isTightEdge(reading(40, 98), reading(40, 99, 'h2'), 1)).toBe(false)
+  expect(isTightEdge(undefined, reading(40, 99), 1)).toBe(false)
+  expect(isTightEdge(reading(40.1, 99.5), reading(40.2, 99.6), 0.1)).toBe(true)
+})
+
+test('the ratio of the windows is a lower bound: the span between crossings less one reading step', async () => {
+  expect(ratioBetween(reading(28, 5), reading(94, 16), 1)).toBe(65 / 11) // 1 December: about 5.9
+})
+
+test('the weekly Last call waits the 5-hour points that leave 1% of a 5-hour window', async () => {
+  const edge = reading(40, 99)
+  expect(isWeeklyDue(reading(43, 99), 99, edge, 5.9)).toBe(false) // waits floor(4.9 - 0.6) = 4 points
+  expect(isWeeklyDue(reading(44, 99), 99, edge, 5.9)).toBe(true)
+  expect(isWeeklyDue(reading(40, 98), 99, edge, 5.9)).toBe(false)
+})
+
+test('the weekly Last call fires at once with no crossing seen, no ratio, a 5-hour reset since, or no room to wait', async () => {
+  expect(isWeeklyDue(reading(40, 99), 99, undefined, 5.9)).toBe(true)
+  expect(isWeeklyDue(reading(40, 99), 99, reading(40, 99), undefined)).toBe(true)
+  expect(isWeeklyDue(reading(2, 99, 'h2'), 99, reading(40, 99), 5.9)).toBe(true)
+  expect(isWeeklyDue(reading(40, 99, 'h1', 'w2'), 99, reading(40, 99), 5.9)).toBe(true)
+  expect(isWeeklyDue(reading(40, 99), 99, reading(40, 99), 1.5)).toBe(true)
 })

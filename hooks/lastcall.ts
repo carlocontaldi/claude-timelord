@@ -81,6 +81,37 @@ export function weeklyPercent(percent: number, share: number | undefined, step: 
   return Math.min(Math.max(percent, Math.round(floored * 10) / 10), 100 - step)
 }
 
+// One reading of both windows, as Last call compares them.
+export type Reading = { fiveHour: number; weekly: number; fiveHourResetsAt: string; weeklyResetsAt: string }
+
+const LAG_POINTS = 0.6 // a crossing is read one response late, at both ends: about 0.3 five-hour points each
+
+export function isSameWindows(a: Reading, b: Reading): boolean {
+  return a.fiveHourResetsAt === b.fiveHourResetsAt && a.weeklyResetsAt === b.weeklyResetsAt
+}
+
+// The weekly reading moved one step while the 5-hour one moved at most one: the weekly crossing is placed within a step.
+export function isTightEdge(prev: Reading | undefined, now: Reading, step: number): boolean {
+  if (!prev || !isSameWindows(prev, now)) return false
+  const fiveHourMoved = now.fiveHour - prev.fiveHour
+  return Math.abs(now.weekly - prev.weekly - step) < step / 2 && fiveHourMoved > -1e-9 && fiveHourMoved < step + 1e-9
+}
+
+// 5-hour points per weekly point between two weekly crossings of one 5-hour window, rounded down by a reading step.
+export function ratioBetween(first: Reading, last: Reading, step: number): number {
+  return (last.fiveHour - first.fiveHour - step) / (last.weekly - first.weekly)
+}
+
+// Whole-number readings: after the weekly reading reaches `percent`, wait the 5-hour points that leave the room
+// `percent` leaves the 5-hour window, assuming readings round down. No crossing seen, or a 5-hour reset since: at once.
+export function isWeeklyDue(now: Reading, percent: number, edge: Reading | undefined, ratio: number | undefined): boolean {
+  if (now.weekly < percent) return false
+  if (!edge || ratio === undefined || edge.weeklyResetsAt !== now.weeklyResetsAt) return true
+  if (edge.fiveHourResetsAt !== now.fiveHourResetsAt) return true
+  const wait = Math.floor((100 - percent) * (ratio - 1) - LAG_POINTS)
+  return wait <= 0 || now.fiveHour >= edge.fiveHour + wait
+}
+
 export function choiceOf(answer: string): Choice {
   if (answer.startsWith(RESUME_HERE)) return 'here'
   return answer === RESUME_FRESH ? 'fresh' : 'leave'
