@@ -161,6 +161,14 @@ class ToolShellTest(unittest.TestCase):
         self.assertTrue(ctl.is_tool_shell_line(windows))
         self.assertFalse(ctl.is_tool_shell_line('node /usr/lib/mcp-server.js --stdio'))
 
+    def test_a_powershell_tool_call_is_known_by_its_launcher_on_windows(self):
+        # As Claude Code 2.1.332 starts the PowerShell tool on windows-latest (seen in CI).
+        launcher = '-Command "$__claudeCodeScript = $env:CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT; Invoke-Expression -Command $__claudeCodeScript"'
+        wrapper = rf'C:\Windows\System32\cmd.exe /d /s /c ""C:\Windows\System32\chcp.com" 65001 >nul & "pwsh.exe" {launcher}'
+        self.assertTrue(ctl.is_tool_shell_line(f'"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -NoProfile {launcher}'))
+        self.assertTrue(ctl.is_tool_shell_line(wrapper))
+        self.assertFalse(ctl.is_tool_shell_line('"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -NoProfile -Command Get-Date'))
+
 
 class FileWorkTest(unittest.TestCase):
     def setUp(self):

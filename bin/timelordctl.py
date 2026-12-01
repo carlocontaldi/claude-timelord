@@ -31,6 +31,8 @@ from timelord_procs import (  # noqa: E402
 FLAG_NAMES = {'play': '▶️ Play', 'hold': '⏳ Hold', 'pause': '⏸️ Pause', 'freeze': '❄️ Freeze', 'stop': '⏹️ Stop'}
 # Each call of the Bash tool first sources a snapshot of the shell setup, kept in this folder of the config directory.
 TOOL_SHELL_MARK = 'shell-snapshots/snapshot-'
+# On Windows the PowerShell tool runs a script handed over in this variable, named on its command line.
+POWERSHELL_TOOL_MARK = 'claude_code_shell_launcher_script'
 FREEZE_POLL_S = 0.5
 STOP_SETTLE_S = 2
 SHARING_RETRIES = 5  # Windows refuses to move or delete a file another process has open for a moment
@@ -41,7 +43,8 @@ def timelord_dir() -> Path:
 
 
 def is_tool_shell_line(line: str) -> bool:
-    return TOOL_SHELL_MARK in line.replace('\\', '/').lower()
+    line = line.replace('\\', '/').lower()
+    return TOOL_SHELL_MARK in line or POWERSHELL_TOOL_MARK in line
 
 
 def is_tool_shell(pid: int) -> bool:
