@@ -1286,6 +1286,28 @@ test('Stop says the context is written to the cache again once the cache window 
   await ui.unmount()
 })
 
+test('a subagent request that ends while the main one still streams keeps Freeze short of the stream stall limit', async ($, on) => {
+  const engine = fakeEngine(on)
+  let release = () => {}
+  const mainOpen = new Promise<void>(resolve => (release = resolve))
+  on('turn.step', async function* (_, e) {
+    if (e.agentId === undefined) await mainOpen
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: { input_tokens: 1 } }
+  })
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  const main = step($)
+  await new Promise(resolve => setTimeout(resolve, 5))
+  await step($, 'agent-1')
+  engine.clock.nowMs = Date.now()
+
+  const armed = await $.command.run({ command: 'timelord', args: 'freeze' })
+  release()
+  await main
+
+  expect(armed.text).toContain('freeze this whole session for up to 2:20')
+})
+
 test('Freeze holds instead when too little free window is left to freeze safely', async ($, on) => {
   const engine = fakeEngine(on)
   fakeSteps(on)

@@ -82,7 +82,7 @@ let isTurnRunning = false
 let wasInterrupted = false
 let stoppingTurnId: string | undefined // the main turn a first Stop ends at its next step
 let wasStoppedNow = false
-let isStreaming = false
+let openStreams = 0 // main and subagent requests overlap, so a count, not a flag
 const lastRequestEndByLoop = new Map<string, number>() // main's and each running subagent's
 let contextTokens = 0
 let cacheTtlS = SUBSCRIPTION_CACHE_TTL_S
@@ -530,7 +530,7 @@ async function toggleKeys($: EngineInterface): Promise<void> {
 }
 
 async function startFreeze($: EngineInterface, nowMs: number): Promise<boolean> {
-  const safeS = freezeWindowS(clock(nowMs), isStreaming, streamSafeS)
+  const safeS = freezeWindowS(clock(nowMs), openStreams > 0, streamSafeS)
   if (safeS < FREEZE_MIN_S) {
     $.ui.toast(`Freeze did not start: ${TOO_LITTLE_TO_FREEZE} Timelord holds instead.`)
     return false
@@ -600,7 +600,7 @@ async function select($: EngineInterface, target: FlagId): Promise<void> {
   if (armedFlag !== target || nowMs > armedUntilMs) {
     armedFlag = target
     armedUntilMs = nowMs + CONFIRM_MS
-    const safeS = freezeWindowS(clock(nowMs), isStreaming, streamSafeS)
+    const safeS = freezeWindowS(clock(nowMs), openStreams > 0, streamSafeS)
     freezeWindowSeconds = safeS < FREEZE_MIN_S ? 0 : Math.min(freezeMaxS, safeS) // 0: the second press holds instead
     return refresh($)
   }
@@ -930,13 +930,13 @@ export const register: Register = (on, options) => {
     if (e.agentId === undefined) isLastCallRead = carriesLastCall // only now is the request sure to be sent
     if (e.agentId === undefined) await clearInflight($) // this request carries the notes appended so far
     if (e.agentId === undefined) await lastCallAtStep($)
-    isStreaming = true
+    openStreams++
     try {
       const result = yield* next(e)
       if (e.agentId === undefined) recordUsage(result.usage) // the estimate is for the main conversation's context
       return result
     } finally {
-      isStreaming = false
+      openStreams--
       lastRequestEndByLoop.set(e.agentId ?? 'main', Date.now())
     }
   })
