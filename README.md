@@ -19,6 +19,13 @@ It also lets you steer Claude. A note you add while Claude works reaches it at i
 paused reaches it when it resumes, so you can frame your request better without ending the turn. Esc, Claude Code's own
 interrupt, is blunt by comparison: it ends the turn, kills running tools, and resuming costs one more request.
 
+Near a usage limit it calls Last call: a working session saves its progress and stops, and Timelord asks what to do at
+the reset. `/timelord ring` 🔔 rings for it whenever you like.
+
+<p align="center">
+  <img src="assets/timelord-banner.png" alt="" width="1280"><br>
+</p>
+
 | State | What stops | What it costs to resume | Danger |
 | --- | --- | --- | --- |
 | ▶️ Play (green) | Nothing | – | – |
@@ -27,8 +34,8 @@ interrupt, is blunt by comparison: it ends the turn, kills running tools, and re
 | ❄️ Freeze (cyan) | The whole session, its panel included | 0 if the automatic thaw runs on time | Nothing in the session responds until it thaws |
 | ⏹️ Stop (blinking red, then red) | The turn, once the running step has landed; a second press stops it at once | Nothing extra; after a second press, one more request | Tools not yet started are refused; a second press cuts the reply and moves running commands to the background |
 
-Hold blinks green while the current step is still running, and turns into a yellow ⌛ once it has landed and nothing is
-running. Stop blinks red in the same way while the turn winds down, and stays red once it has ended.
+Hold blinks green while the current step runs and turns into a yellow ⌛ once it has landed and nothing is running. Stop
+blinks red the same way while the turn winds down, and stays red once it has ended.
 
 ## Requirements
 
@@ -56,80 +63,105 @@ claude plugin install timelord --marketplace carlocontaldi/claude-timelord
 
 ## Use
 
+### Keys and mouse
+
 Click a state, or `◀` and `▶` to slide one step. From the keyboard, `ctrl+x tab` focuses the band. Then `A S D F G` pick
-Play, Hold, Pause, Freeze and Stop, `M` opens the Steer box, and `←`, `→` and Enter move along the slider and pick. The
-letters work only while the band has focus, so typing in the prompt is never affected. Digits are not used: Claude Code
-lets a bare digit typed in an empty prompt press a band button. Timelord adds no other shortcut: `ctrl+a` and `ctrl+d`,
-for instance, already mean line start and exit (or delete) in the prompt, and `ctrl+d` toggles dictation in the VS Code
-panel. These keys are for the terminal: the VS Code panel (2.1.332) draws no button hotkeys and ignores focus
-requests, so use the mouse there.
+Play, Hold, Pause, Freeze and Stop, `B` presses the bell, `M` opens the Steer box, and `←`, `→` and Enter move along the
+slider and pick. The letters work only while the band has focus, so typing in the prompt is never affected.
+
+These keys are for the terminal: the VS Code panel (2.1.332) draws no button hotkeys and ignores focus requests, so use
+the mouse there.
+
+### Slash commands
 
 `/timelord <state>` sets a state from the prompt, with the state in any casing (`/timelord HOLD`). It runs at once, even
-in the middle of a turn. Freeze needs the command twice within five seconds, as its button needs two presses; the first
-run says what will happen. `/timelord stop` ends the turn after its running step, and a second run while the turn winds
-down stops it at once, as the button does. `/timelord steer <note>` sends a Steer note from the prompt, also in any
-casing (`/timelord STEER one more thing`), and its output row repeats the note and says where it went. The command name
-itself must be lowercase: the engine finds a command by its exact name, so `/TIMELORD` goes to the model as plain text.
+in the middle of a turn.
 
-The band has `ℹ️` and `⌨️` at the left end, the slider, and the steer button at the right end. In the compact band the
-slider is centered in the band's width, and queued notes show as `N pending` left of Steer, as far from it as `⌨️` is
-from `ℹ️`; with the info shown, `N pending` ends the row under the band. With the info shown, the three groups are
-spread to the band's edges: the two gaps beside the slider are equal, and Steer ends as far from the right edge as `ℹ️`
-starts from the left. In the VS Code panel's font that needs about 650 px; on a narrower band Steer drops to a second
-row. The chosen state is filled and the others are outlines. `ℹ️`, `⌨️` and Steer are filled while on and outlines while
-off; `◀` and `▶` are outlines, filled for about a second after a press. The band always shows a countdown of the free
-window (the time a pause can last before resuming costs extra tokens). It ends when the first prompt cache runs out: the
-main conversation's or a running subagent's. The state buttons show only their emoji until you press `ℹ️`, which also
-shows a line, two rows at most, that says what the state in force does and what resuming costs, with a token estimate
-for going past the window. `⌨️` shows a row of keys under the buttons: `Ctrl · X · ⇥` at the left (Ctrl+X, then Tab),
-then the key of each button. The arrow keys `←` and `→` sit under the two arrows. Both choices start hidden and are kept
-between sessions.
+- Freeze needs the command twice within five seconds, as its button needs two presses; the first run says what will
+  happen.
+- `/timelord stop` ends the turn after its running step, and a second run while the turn winds down stops it at once,
+  as the button does.
+- `/timelord steer <note>` sends a Steer note from the prompt, also in any casing (`/timelord STEER one more thing`),
+  and its output row repeats the note and says where it went.
+- `/timelord ring` rings for Last call (see [Ring](#ring)).
 
-In every state, a box below the band takes a note that Claude reads mid-run. It is shown at first, and `📨` (`📨 Steer`
-while the info shows) hides it and shows it again; the choice is kept between sessions. Enter sends the note, and the
-box stays for the next one. In the terminal, showing the box with `📨`, or with `M` while the band is focused, puts the
-cursor in it. In the VS Code panel, click the box to type. This is how other agent tools use the word "steer": a message
-delivered at the next step boundary of a running turn, not held until the turn ends. In Play the note is sent at once,
-as a row in the main conversation (`$.session.append`), and Claude reads it with its next request; it arrives as a
-reminder naming Timelord, not as your own words. In the other states the note waits until you resume. A note never goes
-to a subagent: if a subagent is the one that resumes, it passes the note to the main conversation. Queued notes show as
-`N pending`; press it to list them, and `✕` discards one. A note the engine refuses is shown in a warning and a dim row
-with its text, and one that was queued stays queued. In Play no note stays queued: pressing Play with no step waiting on
-the queue sends the queued notes at once, to the running turn or, when Claude is idle, as a new prompt, and a note that
-`timelordctl note` adds in Play goes out within about two seconds. If Claude is idle when you send a note, no turn would
-read it, so it goes out as a new prompt and a warning says so. In Stop it waits instead, and goes out with "Go on." when
-you press Play, or in front of the next message you type. The VS Code chat does not draw a prompt that a plugin sends,
-so the band shows its text, dim, until the next turn ends, and every note Timelord sends also gets a dim row in the
-chat; the model's own copy is kept in the session transcript. A prompt the engine does not accept is shown in a warning
-with its text. In the terminal the note box grows a row for each line the text wraps. The VS Code panel draws a one-line
-box, so a note longer than the box shows again, wrapped and dim, under it.
+### The band
+
+The band has `ℹ️` and `⌨️` at the left end, the slider, and the bell `🔔` and the steer button `📨` at the right end.
+
+- **Looks.** The chosen state is filled and the others are outlines. `ℹ️`, `⌨️` and Steer are filled while on and
+  outlines while off (the bell: see [Ring](#ring)); `◀` and `▶` are outlines, filled for about a second after a press.
+- **Countdown.** The band always shows the free window: the time a pause can last before resuming costs extra tokens. It
+  ends when the first prompt cache runs out, the main conversation's or a running subagent's.
+- **`ℹ️`.** The state buttons show only their emoji until you press `ℹ️`, which also shows a line, two rows at most,
+  that says what the state in force does and what resuming costs, with a token estimate for going past the window.
+- **`🔔`.** Rings for Last call (see [Ring](#ring)); `📨` opens the Steer box.
+- **`⌨️`.** Shows a row of keys under the buttons: `Ctrl · X · ⇥` at the left (Ctrl+X, then Tab), then the key of each
+  button. The arrow keys `←` and `→` sit under the two arrows.
+
+Both choices start hidden and are kept between sessions.
+
+### Steer notes
+
+In every state, a box below the band takes a note that Claude reads mid-run. It is shown at first, and `📨` hides it and
+shows it again; the choice is kept between sessions. Enter sends the note, and the box stays for the next one. In the
+terminal, showing the box with `📨`, or with `M` while the band is focused, puts the cursor in it, and the box grows a
+row for each line the text wraps. In the VS Code panel, click the box to type; it is a one-line box, so a note longer
+than the box shows again, wrapped and dim, under it.
+
+This is how other agent tools use the word "steer": a message delivered at the next step boundary of a running turn, not
+held until the turn ends.
+
+- **Play.** The note is sent at once as a prompt in your name (`prompt.submit` with `asUser`), which enters the running
+  turn at its next step. Claude reads it as your own words, as it reads a message you type mid-turn. A hook or the
+  command defers the send by up to a second, since the engine refuses a submit there.
+- **Hold, Pause, Freeze.** The note waits until you resume.
+- **Stop.** The note waits, and goes out with "Go on." when you press Play, or in front of the next message you type.
+- **Idle** (in any state but Stop, which waits). No turn would read the note, so it goes out as a new prompt and a
+  warning says so.
+- **Subagents.** A note never goes to a subagent: if a subagent is the one that resumes, it passes the note to the main
+  conversation.
+
+Queued notes show as `N queued`, between the bell and Steer (below them with the info shown); press it to list them, and
+`✕` discards one. A note the engine refuses is shown in a warning and a dim row with its text, and is kept in the queue.
+The engine answers when the note should enter the turn, so a refusal shows a moment after the note was sent. In Play no
+note stays queued: pressing Play with no step waiting on the queue sends the queued notes at once, to the running turn
+or, when Claude is idle, as a new prompt, and a note that `timelordctl note` adds in Play goes out within about two
+seconds.
+
+The VS Code chat does not draw a prompt that a plugin sends, so the band shows its text, dim, until the next turn ends,
+and every note Timelord sends also gets a dim row in the chat; the model's own copy is kept in the session transcript. A
+prompt the engine does not accept is shown in a warning with its text.
+
+#### How notes are recorded
 
 The text of every note is kept in the session transcript, the session's `.jsonl` file. The row that gives a note to
-Claude is stored by Claude Code. Timelord also stores what happened to the note. In the terminal its dim rows are that
-record: the terminal stores them in the transcript and draws them again when the session is resumed. The VS Code panel
-does not store its dim rows, so Timelord also stores each one as a notice, a transcript row that the model never reads
-and the panel does not draw (read from the panel's 2.1.332 code). A note queued in Hold, Pause or Freeze gets a notice
-on both, since the band already lists it as pending. A note added with `timelordctl note` is recorded when it is sent,
-and a discarded note is not recorded. A note sent in Play waits in memory until Claude's next request or the end of the
-turn. If the claude process ends first, killed or closed, the note never reaches Claude (seen with SIGKILL and SIGTERM
-on 2.1.332). Timelord keeps such notes in `inflight/` until a request carries them or the turn ends, with an answer or
-an interruption. When the session starts again, each note still listed there gets a warning and a dim row.
+Claude is stored by Claude Code. Timelord also stores what happened to the note.
+
+- **Terminal.** Timelord's dim rows are that record: the terminal stores them in the transcript and draws them again
+  when the session is resumed.
+- **VS Code panel.** It does not store its dim rows, so Timelord also stores each one as a notice, a transcript row that
+  the model never reads and the panel does not draw (read from the panel's 2.1.332 code). A note queued in Hold, Pause
+  or Freeze gets a notice on both surfaces, since the band already lists it as queued.
+- A note added with `timelordctl note` is recorded when it is sent, and a discarded note is not recorded.
+- A note sent in Play waits in memory until Claude's next request or the end of the turn. If the claude process ends
+  first, killed or closed, the note never reaches Claude (seen with SIGKILL and SIGTERM on 2.1.332). Timelord keeps such
+  notes in `inflight/` until a request carries them or the turn ends, with an answer or an interruption. When the
+  session starts again, each note still listed there gets a warning and a dim row.
 
 ## How each state works
 
 - **Hold** holds after the running tool returns, or before the next model request. A message typed in the prompt, or a
   note typed in the band, is read in the same turn when the hold sits after a tool. A typed message arrives as your own
-  words. A band note arrives as a reminder beside the tool result, and in one of six tests the model set it aside as
-  possible injected text, so type instructions in the prompt and use band notes for context. At the very start of a
-  turn, or between two steps, the request is already built, so Timelord cancels it unsent and sends the notes as a new
-  prompt. If you also typed a message while paused, the notes go in front of it in that same prompt, so notes always
-  come before your messages. A message typed while paused waits with the turn and is read after Play.
-- **Pause** stops the shells of this session's Bash tool calls and everything under them, sweeping every second for
-  new ones. A tool shell is known by the shell snapshot it sources first (`shell-snapshots/snapshot-` in its command
-  line), under any config directory. It
-  holds Claude as Hold does. A tool that has not started yet does not start: Claude Code ends a tool hook after 20
-  minutes, so after 18 minutes Timelord tells Claude the call was not run and holds before the next request instead.
-  After Play, Claude can run it again.
+  words. A band note arrives the same way, as your own words. At the very start of a turn, or between two steps, the
+  request is already built, so Timelord cancels it unsent and sends the notes as a new prompt. If you also typed a
+  message while paused, the notes go in front of it in that same prompt, so notes always come before your messages. A
+  message typed while paused waits with the turn and is read after Play.
+- **Pause** stops the shells of this session's Bash tool calls and everything under them, sweeping every second for new
+  ones. A tool shell is known by the shell snapshot it sources first (`shell-snapshots/snapshot-` in its command line),
+  under any config directory. It holds Claude as Hold does. A tool that has not started yet does not start: Claude Code
+  ends a tool hook after 20 minutes, so after 18 minutes Timelord tells Claude the call was not run and holds before the
+  next request instead. After Play, Claude can run it again.
 - **Freeze** freezes the claude process and everything under it from a detached helper. The helper thaws the session a
   little before the free window ends (150 s in the middle of a reply, the tool's timeout during a tool, the cache
   lifetime when idle) and leaves it on Hold. With less than 25 s of free window left (a 15 s minimum plus a 10 s
@@ -137,21 +169,22 @@ an interruption. When the session starts again, each note still listed there get
 - **Stop** ends the running turn once its running step has landed, from the band, the command or `timelordctl`. A reply
   being written finishes, and running tools finish, a running subagent included. Tools the main conversation has not
   started yet are refused with a message that says why, and the next model request is cancelled before it is sent, so
-  nothing is cut and no tokens are spent on it. A second press while the turn winds down stops it at once: the reply
-  being written is cut and kept as it stands, and resuming costs one more request. Unlike Esc, which ends a running
-  Bash command, the second press moves it to the background, where it runs to its end (seen on 2.1.332; other tools
-  were not tried). While Stop is on, Claude makes no request: a turn that a finished background command or another
-  automated message starts is cancelled before its first request and waits for Play. Going back to Play sends "Go
-  on." with any notes, but only if a turn was stopped; a turn that answered on its own gets nothing. Typing your own
-  prompt resumes too.
+  nothing is cut and no tokens are spent on it.
+  - A second press while the turn winds down stops it at once: the reply being written is cut and kept as it stands,
+    and resuming costs one more request. Unlike Esc, which ends a running Bash command, the second press moves it to the
+    background, where it runs to its end (seen on 2.1.332; other tools were not tried).
+  - While Stop is on, Claude makes no request: a turn that a finished background command or another automated message
+    starts is cancelled before its first request and waits for Play.
+  - Going back to Play sends "Go on." with any notes, but only if a turn was stopped; a turn that answered on its own
+    gets nothing. Typing your own prompt resumes too.
 - **Esc** keeps its default behaviour and does not change the state. The one exception is Pause: Esc releases the paused
   tools so it can end them, and the session goes on Hold. Esc while Stop waits for the running step counts as the
   second press, so Play still sends "Go on.".
 
 ## Configure
 
-*Longest Freeze (seconds)* (`freeze_max_seconds`) is unset by default: a Freeze then lasts until a little
-before the free window ends. Set it from a shell; it applies after a restart:
+*Longest Freeze (seconds)* (`freeze_max_seconds`) is unset by default: a Freeze then lasts until a little before the
+free window ends. Set it from a shell; it applies after a restart:
 
 ```
 claude plugin configure timelord@claude-timelord          # shows whether it is set
@@ -160,37 +193,71 @@ echo '{"freeze_max_seconds": "60"}' | claude plugin configure timelord@claude-ti
 
 With the option unset, the environment variable `TIMELORD_FREEZE_MAX_S` sets the same cap.
 
-### Last call
+## Last call
 
 When the 5-hour usage limit window reaches 99% (option *Last call at (%)*, `last_call_percent`; 0 turns it off),
-Timelord tells a session that is working to stop at a safe point and save its progress. The weekly window fires where
-it leaves the same room in tokens, 1% of a 5-hour window. The readings come in whole percents, so Timelord uses the
-5-hour window as the finer meter: once the weekly reading turns 99, it waits the 5-hour points that one weekly point
-holds, less one and a margin (4 points when a week holds about 6 five-hour windows), assuming the readings round down
-so it never waits too long. The ratio is learned between the moments the weekly reading moves while the 5-hour one
-barely does, kept between sessions and replaced by a longer measure or a new week's. The weekly window fires at 99% at
-once when the ratio is not known yet, when no session on this machine saw the weekly reading turn 99 (usage on another
-machine can move it unseen), or when the 5-hour window reset since. With readings in tenths it fires at 100 - 1 / ratio,
-rounded down to a tenth. It costs no
-request: Claude Code reads the share from the headers of the responses the session gets anyway, and Timelord checks it
-whenever Claude Code reports it and before each of Claude's requests. A session that is idle is not told. Each window
-is told once per session. The note goes to the main conversation as a Steer note does in Play, worded for the model:
-Opus and Fable get the goal (update the task's PROGRESS.md with Done, Next, Decisions, what did not work, files and
-open questions, then end with its path on the last line), Sonnet and Haiku the same as numbered steps. Subagents that
-are running get a short note of their own: return what you have and stop.
+Timelord tells a session that is working to stop at a safe point and save its progress.
 
-When the turn has ended, Timelord asks: "Claude saved its work. Your 5-hour limit resets at 21:30 (UTC). What
-then?", with *Resume here*, *Resume in a fresh session* and *Leave it*. The reset reads as today's time, "tomorrow
-at", a weekday within the week, or a date, in the machine's time zone. *Resume here* adds "cache still warm:
-cheapest" when the reset comes while the prompt cache still holds the conversation, and otherwise warns "cache
-expired: costly, ≈180k tokens written again" (the size of the conversation, an estimate). Dismissing the question means
-*Leave it*. The answer goes to `~/.claude/last-call/<session id>.json`, where Claude Goon reads it and does the
-resuming; without Goon nothing more happens. A turn that the limit itself cuts asks nothing, since Goon handles that
-case on its own.
+- **Weekly window.** It fires where it leaves the same room in tokens, 1% of a 5-hour window. The readings are whole
+  percents, so the 5-hour window serves as the finer meter: once the weekly reading turns 99, Timelord waits the 5-hour
+  points that one weekly point holds (about 4 when a week holds 6 five-hour windows), assuming the readings round down
+  so it never waits too long. The ratio is learned between weekly changes and kept between sessions. With readings in
+  tenths it fires at 100 - 1 / ratio, rounded down to a tenth.
+- **At once.** The weekly window fires at 99% with no wait when the ratio is not known yet, when no session on this
+  machine saw the weekly reading turn 99 (usage on another machine can move it unseen), or when the 5-hour window reset
+  since.
+- **Cost.** It costs no request: Claude Code reads the share from the headers of the responses the session gets anyway,
+  and Timelord checks it whenever Claude Code reports it and before each of Claude's requests.
+- **Who is told.** A session that is idle is not told. Each window is told once per session.
+- **The note** goes to the main conversation as a Steer note does in Play, worded for the model: Opus and Fable get the
+  goal (update the task's PROGRESS.md with Done, Next, Decisions, what did not work, files and open questions, then end
+  with its path on the last line), Sonnet and Haiku the same as numbered steps. Subagents that are running get a short
+  note of their own: return what you have and stop.
 
-The share is there only when you sign in with a Claude subscription; with an API key there is none and no note.
-Every reading is appended to `~/.claude/timelord/usage.jsonl`. Claude Code has its own wrap-up near a limit, switched
-off for most accounts; if it is on for yours, Claude gets both notes.
+When the turn has ended, Timelord asks: "Claude saved its work. Your 5-hour limit resets at 21:30 (UTC). What then?",
+with *Resume here*, *Resume in a fresh session* and *Leave it*.
+
+- The reset reads as today's time, "tomorrow at", a weekday within the week, or a date, in the machine's time zone.
+- *Resume here* adds "cache still warm: cheapest" when the reset comes while the prompt cache still holds the
+  conversation, and otherwise warns "cache expired: costly, ≈180k tokens written again" (the size of the conversation,
+  an estimate).
+- Dismissing the question means *Leave it*.
+- The answer goes to `~/.claude/last-call/<session id>.json`, where Claude Goon reads it and does the resuming; without
+  Goon nothing more happens.
+- A turn that the limit itself cuts asks nothing, since Goon handles that case on its own.
+
+The share is there only when you sign in with a Claude subscription; with an API key there is none and no note. Every
+reading is appended to `~/.claude/timelord/usage.jsonl`. Claude Code has its own wrap-up near a limit, switched off for
+most accounts; if it is on for yours, Claude gets both notes.
+
+### Ring
+
+Ring calls Last call now, without waiting for a limit: Claude gets the note, saves its progress and stops, you get the
+question, and the same file is written. Press the bell `🔔` twice within five seconds, or run `/timelord ring` or
+`timelordctl ring <id>` (the command and `timelordctl` need no second press).
+
+- The note says you asked for it, not that a limit is near.
+- It asks about the window closest to its limit that has a reset time. With no usage reading (an API-key login) Claude
+  only saves, and nothing is asked.
+- An idle session gets the note as a new prompt.
+- Outside Play the Ring is reserved: it rings once Timelord is back on Play. A reservation does not survive a restart of
+  the session. Ring again to cancel it. `timelordctl` refuses a frozen session: thaw it first.
+- It does not use up the window's automatic call: Last call still fires at 99% later. While a Ring is under way, until
+  the turn that read its note ends, the automatic call waits. A Ring is refused while another Last call waits for its
+  question.
+
+The bell shows where the Ring stands:
+
+| Bell | Meaning | Press it again to |
+| --- | --- | --- |
+| Transparent | Nothing rung, or the work is not being continued | Ring (two presses); after a negative answer, be asked again |
+| Blinking | Reserved outside Play, or rung and waiting for the question | Cancel the reservation; once rung, a press only says Claude is saving |
+| Filled | You answered *Resume here* or *Resume in a fresh session* | Cancel the continuation |
+
+A Ring ends, and the bell goes back to transparent, when work goes on in the session (a new turn) or the window's reset
+passes. Cancelling writes *Leave it* in the answer file and needs a Goon that reads it again (see Goon's README); an
+older Goon still continues the session. *Filled* only means the answer asked for a continuation: Goon must be installed
+and on.
 
 ## Command line
 
@@ -200,6 +267,7 @@ off for most accounts; if it is on for yours, Claude gets both notes.
 bin/timelordctl.py status --watch     # every session, its state and countdown, once a second
 bin/timelordctl.py set <id> hold      # play, hold, pause, freeze or stop; a second stop stops the turn at once
 bin/timelordctl.py note <id> "text"   # a note for the resume
+bin/timelordctl.py ring <id>          # Last call now
 bin/timelordctl.py thaw <id>          # end a Freeze or Pause now, leaving Hold
 ```
 
@@ -208,32 +276,33 @@ bin/timelordctl.py thaw <id>          # end a Freeze or Pause now, leaving Hold
 ## Recovery
 
 If a session stays frozen, run `bin/timelordctl.py thaw <id>`. On Linux, `kill -CONT <pid>` on the claude process and
-its children also ends the freeze; the pids are in `~/.claude/timelord/frozen/<id>.freeze.json`. On Windows, a tool
-that resumes processes (Process Explorer's Resume, for one) does the same. Timelord only suspends and resumes
-processes of your own user whose start time matches its record, so a reused pid is never touched.
+its children also ends the freeze; the pids are in `~/.claude/timelord/frozen/<id>.freeze.json`. On Windows, a tool that
+resumes processes (Process Explorer's Resume, for one) does the same. Timelord only suspends and resumes processes of
+your own user whose start time matches its record, so a reused pid is never touched.
 
 ## Files
 
-State lives in `~/.claude/timelord/` (or `TIMELORD_DIR`): `sessions/` (written by the mod each second), `control/`
-(requests from the command line), `held/` (the hold marker), `notes/`, `inflight/` (Play notes no request has carried
-yet), `frozen/` (what is paused or frozen, for the thaw) and `usage.jsonl` (the usage limit readings),
-`weekly-edge.json` (where the weekly reading turned 99); the Last call answers are in `~/.claude/last-call/`, shared
-with Goon.
+State lives in `~/.claude/timelord/` (or `TIMELORD_DIR`):
+
+- `sessions/`: written by the mod each second.
+- `control/`: requests from the command line.
+- `held/`: the hold marker.
+- `notes/`.
+- `inflight/`: Play notes no request has carried yet.
+- `frozen/`: what is paused or frozen, for the thaw.
+- `usage.jsonl`: the usage limit readings.
+- `weekly-edge.json`: where the weekly reading turned 99.
+
+The Last call answers are in `~/.claude/last-call/`, shared with Goon.
 
 ## Limits
 
-- On Windows (as of this version) the helper's tests ran with Windows Python under Wine, which does not report
-  command lines, so Pause there is untested; whether Pause finds the shells of the PowerShell tool is not known yet.
+- On Windows (as of this version) the helper's tests ran with Windows Python under Wine, which does not report command
+  lines, so Pause there is untested; whether Pause finds the shells of the PowerShell tool is not known yet.
   `tests/e2e_pause.py` checks both with a real `claude` and a fake API, and CI runs it on Windows.
-- In the VS Code panel (2.1.332) the band's keys and focus requests do nothing, a prompt a plugin sends is not drawn in
-  the chat, and transcript notices are not drawn. Timelord shows that text in the band or as dim rows instead.
-- Claude can set a band note aside as possibly injected text. In tests with Haiku this happened to notes delivered
-  beside a tool result, in one run of six and again in a later run. Type instructions in the prompt and use band notes
-  for context.
-- A note sent in Play is lost if the claude process ends before Claude's next request. The next start warns about it.
-- Not tried in a real session: a Pause that reaches the 18-minute tool limit, a Freeze in the VS Code panel, pauses
-  longer than an hour, subagents and background tasks under each state, and a turn that ends on an error while a Play
-  note waits.
+- Claude Code labels a plugin's own row "not from the user", so Timelord sends its notes in your name: the ones you
+  write, the Ring note and the automatic Last call note. Earlier versions sent band notes as plugin rows, and the model
+  set some aside as possibly injected text (one run of six with Haiku, and again in a later run).
 
 ## Test
 
