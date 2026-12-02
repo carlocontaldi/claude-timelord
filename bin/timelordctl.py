@@ -220,6 +220,12 @@ def set_flag(session_id: str, flag: str) -> None:
     write_control(session_id, flag, 'cli')
 
 
+def ring(session_id: str) -> None:
+    if frozen_path(session_id, 'freeze').exists():
+        sys.exit(f'timelord: session {session_id} is frozen and cannot ring; run `timelordctl thaw {session_id[:8]}`')
+    write_control(session_id, 'ring', 'cli')
+
+
 def add_note(session_id: str, text: str) -> None:
     append_lines(timelord_dir() / 'notes' / f'{session_id}.txt', [text.rstrip('\n')])
 
@@ -260,6 +266,7 @@ def main() -> None:
             sub.add_argument('--flag', choices=FLAG_NAMES, default='hold')
         else:
             sub.add_argument('text')
+    commands.add_parser('ring').add_argument('session', help='session id or a unique prefix')
     commands.add_parser('register').add_argument('--pid', type=int, required=True)
     for name in ('pause-tools', 'resume-tools', 'freeze', 'freeze-worker'):
         sub = commands.add_parser(name)
@@ -303,6 +310,8 @@ def main() -> None:
         set_flag(resolve_session(args.session), args.flag)
     elif args.command == 'thaw':
         thaw(resolve_session(args.session), args.flag)
+    elif args.command == 'ring':
+        ring(resolve_session(args.session))
     else:
         add_note(resolve_session(args.session), args.text)
 

@@ -25,7 +25,7 @@ function viewOf(overrides: Partial<View>): View {
   return {
     flag: 'play', sinceMs: NOW, nowMs: NOW, windowEndsAtMs: null, windowTotalMs: null, windowLabel: '',
     costText: '', notes: 0, noteLines: [], isPendingOpen: false, noteRows: 1, noteDraft: '', isTurnRunning: true, willSendContinue: false, sentPrompt: null, armedFlag: null, armedUntilMs: 0, freezeWindowS: 0, holdPhase: null, stopPhase: null,
-    showInfo: false, showKeys: false, isNoteOpen: false, litArrow: null, sessionShort: 'abcd1234', problem: null, ...overrides,
+    showInfo: false, showKeys: false, isNoteOpen: false, litArrow: null, ring: 'idle', ringArmedUntilMs: 0, sessionShort: 'abcd1234', problem: null, ...overrides,
   } // fmt: skip
 }
 
@@ -35,7 +35,7 @@ for (const surface of ['terminal', 'vscode'] as const) {
     const ui = await $.ui.mount({ ...BAND, surface })
 
     const keys = (await ui.findAll({ type: 'Button' })).map(button => button.key)
-    expect(keys).toEqual(['info', 'keys', 'softer', 'play', 'hold', 'pause', 'freeze', 'stop', 'harder', 'addnote'])
+    expect(keys).toEqual(['info', 'keys', 'softer', 'play', 'hold', 'pause', 'freeze', 'stop', 'harder', 'ring', 'addnote'])
     expect(await ui.find({ type: 'Text', text: /^Timelord$/ })).toBeUndefined()
     expect(await ui.find({ type: 'Input' })).toBeUndefined()
     await ui.unmount()
@@ -62,7 +62,7 @@ for (const surface of ['terminal', 'vscode'] as const) {
     const ui = await $.ui.mount({ ...BAND, surface })
 
     const dim = Object.fromEntries((await ui.findAll({ type: 'Button' })).map(button => [button.key, button.props.dimColor === true]))
-    expect(dim).toEqual({ softer: true, play: true, hold: true, pause: false, freeze: true, stop: true, harder: true, info: true, keys: true, addnote: true })
+    expect(dim).toEqual({ softer: true, play: true, hold: true, pause: false, freeze: true, stop: true, harder: true, info: true, keys: true, ring: true, addnote: true })
     await ui.unmount()
   })
 
@@ -94,17 +94,17 @@ for (const surface of ['terminal', 'vscode'] as const) {
     // The surface draws Progress and Input from its own primitives, so they are found by text and key.
     expect((await ui.find({ type: 'Text', text: /^2:05 left$/ }))?.text).toBe('2:05 left')
     expect(await ui.find({ key: 'note' })).toBeDefined()
-    expect((await ui.find({ key: 'pending' }))?.text).toBe('2 pending')
+    expect((await ui.find({ key: 'pending' }))?.text).toBe('2 queued')
     expect(await ui.find({ key: 'addnote' })).toBeDefined()
     await ui.unmount()
   })
 
-  test(`info leads the row, the slider follows and the steer button ends it on ${surface}`, async ($, on) => {
+  test(`info leads the row, the slider follows and the bell and the steer button end it on ${surface}`, async ($, on) => {
     on('state.get', () => ({ value: { value: viewOf({ flag: 'hold', holdPhase: 'held', showInfo: true }), version: 1 } }))
     const ui = await $.ui.mount({ ...BAND, surface })
 
     const keys = (await ui.findAll({ type: 'Button' })).map(button => button.key)
-    expect(keys).toEqual(['info', 'keys', 'softer', 'play', 'hold', 'pause', 'freeze', 'stop', 'harder', 'addnote'])
+    expect(keys).toEqual(['info', 'keys', 'softer', 'play', 'hold', 'pause', 'freeze', 'stop', 'harder', 'ring', 'addnote'])
     await ui.unmount()
   })
 
@@ -120,28 +120,28 @@ for (const surface of ['terminal', 'vscode'] as const) {
     const row = await $.ui.mount({ ...BAND, surface })
     expect((await row.find({ type: 'Text', text: /Ctrl/ }))?.text).toBe('Ctrl · X · ⇥')
     const texts = (await row.findAll({ type: 'Text' })).map(text => text.text)
-    expect(['←', 'A', 'S', 'D', 'F', 'G', 'M', '→'].every(key => texts.includes(key))).toBe(true)
+    expect(['←', 'A', 'S', 'D', 'F', 'G', 'B', 'M', '→'].every(key => texts.includes(key))).toBe(true)
     const hotkeys = Object.fromEntries((await row.findAll({ type: 'Button' })).map(button => [button.key, button.props.hotkey]))
-    expect(hotkeys).toMatchObject({ play: 'a', hold: 's', pause: 'd', freeze: 'f', stop: 'g', addnote: 'm' })
+    expect(hotkeys).toMatchObject({ play: 'a', hold: 's', pause: 'd', freeze: 'f', stop: 'g', ring: 'b', addnote: 'm' })
     await row.unmount()
   })
 
-  test(`pending notes end the info row on ${surface}`, async ($, on) => {
+  test(`queued notes end the info row on ${surface}`, async ($, on) => {
     const shown = viewOf({ flag: 'hold', holdPhase: 'held', showInfo: true, notes: 1 })
     on('state.get', () => ({ value: { value: shown, version: 1 } }))
     const ui = await $.ui.mount({ ...BAND, surface })
 
-    expect(plain((await ui.find({ key: 'pending' }))?.text)).toBe('1 pending')
+    expect(plain((await ui.find({ key: 'pending' }))?.text)).toBe('1 queued')
     await ui.unmount()
   })
 
-  test(`Steer and pending are the same width and the info text takes two rows at most on ${surface}`, async ($, on) => {
+  test(`with the info shown the bell and Steer keep only their emoji, as ℹ️ and ⌨️ do, and the info text takes two rows at most on ${surface}`, async ($, on) => {
     on('state.get', () => ({ value: { value: viewOf({ flag: 'hold', holdPhase: 'held', showInfo: true, notes: 2, costText: 'cost' }), version: 1 } }))
     const ui = await $.ui.mount({ ...BAND, surface })
 
-    const steer = (await ui.find({ key: 'addnote' }))?.text ?? ''
-    const pending = (await ui.find({ key: 'pending' }))?.text ?? ''
-    expect(Math.abs(emOf(steer) - emOf(pending))).toBeLessThan(0.15)
+    expect([(await ui.find({ key: 'ring' }))?.text, (await ui.find({ key: 'addnote' }))?.text]).toEqual(['🔔', '📨'])
+    expect(plain((await ui.find({ key: 'pending' }))?.text)).toBe('2 queued')
+    expect(emOf((await ui.find({ key: 'pending' }))?.text ?? '')).toBeGreaterThanOrEqual(emOf('🔔📨'))
     expect((await ui.find({ type: 'Text', text: /Finishes this step/ }))?.props.maxLines).toBe(2)
     await ui.unmount()
   })
@@ -173,7 +173,7 @@ for (const surface of ['terminal', 'vscode'] as const) {
     }
   })
 
-  test(`compact mode puts pending left of Steer, as far from it as ℹ️ is from ⌨️, on ${surface}`, async ($, on) => {
+  test(`compact mode puts the queued button between the bell and Steer, as far apart as ℹ️ and ⌨️ are, on ${surface}`, async ($, on) => {
     on('state.get', () => ({ value: { value: viewOf({ flag: 'hold', holdPhase: 'held', notes: 2 }), version: 1 } }))
     const ui = await $.ui.mount({ ...BAND, surface })
     type Node = { props: Record<string, unknown>; children: Node[] }
@@ -183,13 +183,13 @@ for (const surface of ['terminal', 'vscode'] as const) {
       typeof node !== 'object' || node === null ? [] : [String((node as Node).props?.key), ...((node as Node).children ?? []).flatMap(keysIn)]
     const infoRow = left!.children[0]!.children[0]!
 
-    expect(keysIn(right!).filter(key => key === 'pending' || key === 'addnote')).toEqual(['pending', 'addnote'])
+    expect(keysIn(right!).filter(key => key === 'pending' || key === 'ring' || key === 'addnote')).toEqual(['ring', 'pending', 'addnote'])
     expect(right!.props.columnGap).toBe(infoRow.props.gap)
     expect((await ui.findAll({ key: 'pending' })).length).toBe(1)
     await ui.unmount()
   })
 
-  test(`the header wraps by groups and keeps the pending button out of it on ${surface}`, async ($, on) => {
+  test(`the header wraps by groups and keeps the queued button out of it on ${surface}`, async ($, on) => {
     on('state.get', () => ({ value: { value: viewOf({ flag: 'hold', holdPhase: 'held', notes: 2, showInfo: true }), version: 1 }}))
     const ui = await $.ui.mount({ ...BAND, surface })
 
@@ -204,12 +204,12 @@ for (const surface of ['terminal', 'vscode'] as const) {
     await ui.unmount()
   })
 
-  test(`an open pending list offers a discard button for each note on ${surface}`, async ($, on) => {
+  test(`an open queued list offers a discard button for each note on ${surface}`, async ($, on) => {
     let shown = viewOf({ flag: 'hold', holdPhase: 'held', notes: 2, noteLines: ['check the logs', 'use staging'] })
     on('state.get', () => ({ value: { value: shown, version: 1 } }))
 
     const closed = await $.ui.mount({ ...BAND, surface })
-    expect((await closed.find({ key: 'pending' }))?.text).toBe('2 pending')
+    expect((await closed.find({ key: 'pending' }))?.text).toBe('2 queued')
     expect(await closed.find({ key: 'discard-0' })).toBeUndefined()
     expect((await closed.find({ key: 'pending' }))?.props.dimColor).toBe(false) // filled until pressed
     await closed.unmount()
@@ -235,7 +235,7 @@ for (const surface of ['terminal', 'vscode'] as const) {
 
     shown = { ...shown, showInfo: true }
     const info = await $.ui.mount({ ...BAND, surface })
-    expect(plain((await info.find({ key: 'addnote' }))?.text)).toBe('📨 Steer')
+    expect(plain((await info.find({ key: 'addnote' }))?.text)).toBe('📨')
     await info.unmount()
   })
 
@@ -253,6 +253,58 @@ for (const surface of ['terminal', 'vscode'] as const) {
 
     expect((await ui.find({ type: 'Text', text: /again to hold/ }))?.text).toBe('Press ❄️ again to hold: too little free window is left to freeze safely.')
     await ui.unmount()
+  })
+
+  test(`the bell is transparent when idle and after a negative answer, filled while the work will be continued on ${surface}`, async ($, on) => {
+    let shown = viewOf({})
+    on('state.get', () => ({ value: { value: shown, version: 1 } }))
+    const dimmed: Record<string, boolean | undefined> = {}
+    for (const ring of ['idle', 'asking', 'saved', 'continuing'] as const) {
+      shown = viewOf({ ring })
+      const ui = await $.ui.mount({ ...BAND, surface })
+      dimmed[ring] = (await ui.find({ key: 'ring' }))?.props.dimColor as boolean | undefined
+      await ui.unmount()
+    }
+
+    expect(dimmed).toEqual({ idle: true, asking: true, saved: true, continuing: false })
+  })
+
+  test(`the bell blinks every second while reserved and while the question is awaited on ${surface}`, async ($, on) => {
+    let shown = viewOf({})
+    on('state.get', () => ({ value: { value: shown, version: 1 } }))
+    const seen: Record<string, (boolean | undefined)[]> = {}
+    for (const ring of ['reserved', 'pending'] as const) {
+      seen[ring] = []
+      for (const nowMs of [NOW, NOW + 1000, NOW + 2000]) {
+        shown = viewOf({ ring, nowMs })
+        const ui = await $.ui.mount({ ...BAND, surface })
+        seen[ring]!.push((await ui.find({ key: 'ring' }))?.props.dimColor as boolean | undefined)
+        await ui.unmount()
+      }
+    }
+
+    expect(seen).toEqual({ reserved: [false, true, false], pending: [false, true, false] })
+  })
+
+  test(`the first press of the bell says what the second one does on ${surface}`, async ($, on) => {
+    let shown = viewOf({ ringArmedUntilMs: NOW + 4000 })
+    on('state.get', () => ({ value: { value: shown, version: 1 } }))
+
+    const play = await $.ui.mount({ ...BAND, surface })
+    expect((await play.find({ type: 'Text', text: /again to ring/ }))?.text).toBe(
+      'Press 🔔 again to ring for Last call: Claude saves its work and stops, then you choose what to do at the reset.',
+    )
+    await play.unmount()
+
+    shown = viewOf({ flag: 'hold', holdPhase: 'held', ringArmedUntilMs: NOW + 4000 })
+    const hold = await $.ui.mount({ ...BAND, surface })
+    expect((await hold.find({ type: 'Text', text: /again to ring/ }))?.text).toContain('It rings when Timelord is back on Play.')
+    await hold.unmount()
+
+    shown = viewOf({ ringArmedUntilMs: NOW - 1 })
+    const expired = await $.ui.mount({ ...BAND, surface })
+    expect(await expired.find({ type: 'Text', text: /again to ring/ })).toBeUndefined()
+    await expired.unmount()
   })
 }
 

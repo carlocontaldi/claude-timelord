@@ -1,14 +1,14 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, SessionRateLimit } from 'claude-code'
 
-import type { FlagId, View } from '../types'
+import type { FlagId, RingState, View } from '../types'
 import { FLAGS, HELD, BAND_KEYS, flagById, neighbour } from './flags'
 import type { Flag } from './flags'
 import {
   FREEZE_MIN_S, RAISED_STREAM_STALL_SAFE_S, STREAM_STALL_SAFE_S, costText, formatLeft, freeWindow, freezeWindowS, NOTE_MAX_ROWS, emOf, noteRowsFor, noteRowChars, noteShares, padToEm,
 } from './window' // fmt: skip
 import {
-  LAST_CALL_PERCENT_DEFAULT, LEAVE_IT, SUBAGENT_NOTE, choiceOf, isSameWindows, isTightEdge, isWeeklyDue, lastCallOptions, lastCallQuestion, limitLabel, noteFor, pathOnLastLine, ratioBetween, weeklyPercent, zoneName,
+  LAST_CALL_PERCENT_DEFAULT, LEAVE_IT, RING_SUBAGENT_NOTE, SUBAGENT_NOTE, choiceOf, fullestWindow, isSameWindows, isTightEdge, isWeeklyDue, lastCallOptions, lastCallQuestion, limitLabel, noteFor, pathOnLastLine, ratioBetween, weeklyPercent, zoneName,
 } from './lastcall' // fmt: skip
 import type { Choice, Reading } from './lastcall'
 
@@ -35,6 +35,7 @@ const ARROW_LIT_MS = 1000
 const CONFIRMED_FLAGS: readonly FlagId[] = ['freeze']
 const FREEZE_GRACE_MS = 5000
 const BASH_DEFAULT_TIMEOUT_MS = 120_000
+const SHELL_TOOLS: readonly string[] = ['Bash', 'PowerShell'] // the engine's tool names include PowerShell only on Windows
 const SUBSCRIPTION_CACHE_TTL_S = 3600
 const API_CACHE_TTL_S = 300
 const NOTE_HEADER = 'Note from the user, added while this session was paused:'
@@ -56,8 +57,9 @@ const NOTE_OPEN_KEY = 'showNote'
 const NOTE_EMOJI = '📨'
 const NOTE_KEY = 'm'
 const NOTE_FIELD = 'note'
-const NOTE_LABEL = `${NOTE_EMOJI} Steer`
-const ACTION_EM = emOf('88 pending') // Steer and pending are padded to it so the two buttons match
+const RING_EMOJI = '🔔'
+const RING_KEY = 'b'
+const QUEUED_EM = emOf(`${RING_EMOJI}${NOTE_EMOJI}`) + 1.5 // the label of queued notes spans the bell and Steer: their chrome and gap, an estimate
 const SIDE_COMPACT_CH = 10 // both ends of the compact band keep this much, so the slider is centered in the band
 const NOTE_PLACEHOLDER = 'Steer Claude: held now, delivered when you resume'
 const NOTE_PLACEHOLDER_LIVE = 'Steer Claude: sent now, delivered at the next step'
@@ -95,6 +97,11 @@ const lastCallWindows = new Set<string>() // the windows, by kind and reset time
 let lastCallDir = ''
 let lastCallToAsk: LastCall | undefined // a note sent; the question waits for the main turn to end
 let isLastCallRead = false // a main request has carried the note since it was sent
+let ringState: RingState = 'idle'
+let ringArmedUntilMs = 0 // the bell's first press, until the second must come
+let isLastCallUnentered = false // a Last call note is handed over and has not entered the turn yet
+let ringMarker: LastCall | undefined // the answered marker of the Ring, for a cancel or a second question
+let ringPrompt: string | undefined // an idle Ring's note, as the prompt the engine has not yet taken
 type Ratio = { k: number; span: number; week: string } // 5-hour points per weekly point (a lower bound), over `span`
 let ratio: Ratio | undefined
 let lastReading: Reading | undefined
@@ -124,8 +131,11 @@ let handover: { notes: string; untilMs: number } | undefined
 let commandDepth = 0
 let isLogStored = false
 let inflightNotes: string[] = []
+let queuedNotes: string[] = [] // notes handed to the engine as a prompt that has not entered the turn yet
 let refusedQueue: string | undefined // the queue as it stood when the engine last refused it
-const deferredPrompts: string[] = []
+const deferredPrompts: { text: string; isUserWords: boolean }[] = []
+type DeferredSend = { text: string; isRequeued: boolean; dispatch: () => void }
+const deferredSends: DeferredSend[] = [] // notes for the running turn that a hook holds back until the tick
 const ownPrompts = new Set<string>()
 let activeHolds = 0
 let notesLock: Promise<unknown> = Promise.resolve()
@@ -266,7 +276,59 @@ async function togglePending($: EngineInterface): Promise<void> {
   await refresh($)
 }
 
-// The row joins the main conversation, so a subagent that resumes cannot take a note meant for Claude.
+// The person's own words enter the running turn as their prompt (`asUser`), so the model reads them as theirs: the engine
+// frames a plugin's own row "not from the user". The call settles only when the prompt has entered, at the turn's next
+// step, so it is never awaited: a hook or the tick would stall behind a running tool.
+type UserWords = {
+  isRequeued?: boolean
+  isInHook?: boolean // a tool or step hook: the engine refuses a submit there, so it waits for the tick
+  isSteer?: boolean // false for Last call, which is not a note the person wrote
+  onRefused?: () => Promise<void>
+  onEntered?: () => Promise<void> // the prompt has entered the running turn
+}
+
+async function sendUserWords($: EngineInterface, text: string, { isRequeued = false, isInHook = false, isSteer = true, onRefused, onEntered }: UserWords = {}): Promise<void> {
+  const label = isSteer ? 'Steer note' : 'Last call note'
+  await record($, `${NOTE_EMOJI} ${label} sent to the conversation: ${noteBody(text)}`)
+  if (isSteer) await markInflight($, text, true)
+  const refuse = async (reason: string) => {
+    ownPrompts.delete(text)
+    if (isSteer) await dropQueued($, text)
+    $.ui.toast(`${isSteer ? 'Your note' : 'The Last call note'} was not delivered (${reason}): ${text}`)
+    await record($, `${NOTE_EMOJI} ${label} ${NOTE_RESULT.refused} (${reason})${isRequeued ? ', kept in the queue' : ''}: ${noteBody(text)}`)
+    await onRefused?.()
+  }
+  const dispatch = () => {
+    ownPrompts.add(text)
+    void $.prompt
+      .submit({ text, asUser: true, wait: false })
+      .then(done => done.drop, err => String(err))
+      .then(async reason => {
+        if (reason !== undefined) return refuse(reason)
+        if (isSteer) await dropQueued($, text)
+        await onEntered?.()
+      })
+      .catch(err => $.ui.log(`timelord: ${err}`, { to: 'debug' }))
+  }
+  // The engine refuses a submit from inside a command.run hook, and from a tool or step hook, which would wait on the turn.
+  if (commandDepth > 0 || isInHook) deferredSends.push({ text, isRequeued, dispatch })
+  else dispatch()
+}
+
+// A note that waited for the tick goes out unless Play was left meanwhile: then it goes back to the queue, as held notes do.
+function flushSends($: EngineInterface): void {
+  for (const send of deferredSends.splice(0)) {
+    if (send.isRequeued && flag !== 'play') void keepQueued($, send.text).catch(err => $.ui.log(`timelord: ${err}`, { to: 'debug' }))
+    else send.dispatch()
+  }
+}
+
+async function keepQueued($: EngineInterface, notes: string): Promise<void> {
+  await dropQueued($, notes)
+  await requeueNotes($, notes)
+}
+
+// A row in the main conversation, for what Timelord says itself; a subagent that resumes cannot take it.
 async function appendToMain($: EngineInterface, text: string, isRequeued = false): Promise<boolean> {
   const refusal = await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } }).then(
     done => done.deny,
@@ -303,18 +365,33 @@ async function storeNotice($: EngineInterface, text: string): Promise<void> {
 }
 
 // A note appended to a running main loop waits in memory for its next request: a process that ends first drops it.
-async function markInflight($: EngineInterface, text: string): Promise<void> {
+async function markInflight($: EngineInterface, text: string, isQueued = false): Promise<void> {
   await withInflightLock($, async () => {
-    inflightNotes.push(noteBody(text))
-    await $.fs.write(paths!.inflight, JSON.stringify({ pid, pidStart, notes: inflightNotes }))
+    ;(isQueued ? queuedNotes : inflightNotes).push(noteBody(text))
+    await writeInflight($)
   })
+}
+
+async function writeInflight($: EngineInterface): Promise<void> {
+  if (inflightNotes.length + queuedNotes.length === 0) await helper($, ['rm', paths!.inflight])
+  else await $.fs.write(paths!.inflight, JSON.stringify({ pid, pidStart, notes: [...inflightNotes, ...queuedNotes] }))
 }
 
 async function clearInflight($: EngineInterface): Promise<void> {
   await withInflightLock($, async () => {
     if (inflightNotes.length === 0 || !paths) return
     inflightNotes = []
-    await helper($, ['rm', paths.inflight])
+    await writeInflight($)
+  })
+}
+
+// The prompt that carried a note has entered the turn, or the engine refused it: it no longer waits.
+async function dropQueued($: EngineInterface, text: string): Promise<void> {
+  await withInflightLock($, async () => {
+    const at = queuedNotes.indexOf(noteBody(text))
+    if (at < 0 || !paths) return
+    queuedNotes.splice(at, 1)
+    await writeInflight($)
   })
 }
 
@@ -359,7 +436,15 @@ async function requeueNotes($: EngineInterface, notes: string): Promise<void> {
 async function deliverQueued($: EngineInterface): Promise<void> {
   refusedQueue = undefined
   const notes = await claimNotes($)
-  if (!notes || (await appendToMain($, notes, true))) return
+  if (!notes) return
+  await sendUserWords($, notes, {
+    isRequeued: true,
+    onRefused: () => keepRefused($, notes),
+  })
+}
+
+// A refused note goes back to the queue, and the queue waits until it changes instead of being offered every second.
+async function keepRefused($: EngineInterface, notes: string): Promise<void> {
   await requeueNotes($, notes)
   refusedQueue = await $.fs.read(paths!.notes)
 }
@@ -384,26 +469,141 @@ async function onRateLimits($: EngineInterface, limits: readonly SessionRateLimi
 }
 
 // Near a usage limit, any window, a working session is told to save and stop, once per window.
-async function sendLastCall($: EngineInterface, limits: readonly SessionRateLimit[]): Promise<void> {
+async function sendLastCall($: EngineInterface, limits: readonly SessionRateLimit[], isInStepHook = false): Promise<void> {
+  if (ringState === 'pending') return // the Ring's own call is under way
   const isNew = (window: SessionRateLimit) => window.resetsAt !== undefined && !lastCallWindows.has(`${window.kind}@${window.resetsAt}`)
   const isWeeklyDueNow = await isWeeklyNear($, limits)
   const near = limits.find(window => (window.kind === 'seven_day' ? isWeeklyDueNow : window.percentUsed >= lastCallPercent) && isNew(window))
   if (!near?.resetsAt) return
   const key = `${near.kind}@${near.resetsAt}`
   lastCallWindows.add(key) // before the await, so a measure and a step cannot both send it
-  if (!(await appendToMain($, noteFor(mainModel)))) {
-    lastCallWindows.delete(key) // refused: tried again at the next reading
+  $.ui.toast(`Last call: ${limitLabel(near.kind)} at ${near.percentUsed}%. Claude is being told to save its work.`)
+  await deliverLastCall($, near, false, async () => void lastCallWindows.delete(key), isInStepHook) // refused: tried again at the next reading
+}
+
+// The bell, `/timelord ring` and `timelordctl ring`. Idle: two presses ring Last call now, or reserve it outside Play.
+// Later presses undo what the Ring has done: a reservation, the continuation Goon was told, or the answer.
+async function pressRing($: EngineInterface, isConfirmed: boolean): Promise<string | undefined> {
+  if (ringState === 'reserved') {
+    endRing()
+    await refresh($)
+    return 'Ring cancelled: it will not ring when Timelord is back on Play.'
+  }
+  if (ringState === 'pending') return 'Claude is saving its work. The question comes once it has stopped.'
+  if (ringState === 'asking') return 'The question is already open.'
+  if (ringState === 'continuing') return cancelContinuation($)
+  if (ringState === 'saved') return askAgain($)
+  if (lastCallToAsk || isLastCallUnentered) return 'A Last call is already under way.'
+  const nowMs = await $.clock.now()
+  if (!isConfirmed && nowMs >= ringArmedUntilMs) {
+    ringArmedUntilMs = nowMs + CONFIRM_MS
+    await refresh($)
+    return undefined
+  }
+  ringArmedUntilMs = 0
+  if (flag !== 'play') {
+    ringState = 'reserved'
+    await refresh($)
+    return `Ring reserved: it rings when Timelord is back on ${stateOf('play')}. Ring again to cancel.`
+  }
+  const said = await ringNow($)
+  await refresh($)
+  return said
+}
+
+// Last call now, for the window closest to its limit; the automatic call at 99% stays free for later.
+async function ringNow($: EngineInterface): Promise<string> {
+  ringState = 'pending' // before any await, so two Rings cannot both send
+  const usage = await $.session.usage().catch(() => undefined)
+  const near = fullestWindow(usage?.rateLimits ?? [])
+  await deliverLastCall($, near, true, () => abandonRing($))
+  if (!near) ringState = 'idle' // no window to ask about: no question follows
+  if (!near) return 'Ring: Claude will save its work at its next step. There is no usage reading, so nothing is asked afterwards.'
+  return `Ring: Claude will save its work at its next step. Your ${limitLabel(near.kind)} is at ${near.percentUsed}%; you are asked what then once it stops.`
+}
+
+// A reservation rings once Play has settled and no prompt of Timelord's own is on its way, so the question follows
+// the turn that read the note.
+async function ringReserved($: EngineInterface, nowMs: number): Promise<void> {
+  if (ringState !== 'reserved' || flag !== 'play' || activeHolds > 0 || nowMs - flagSinceMs < PLAY_SETTLE_MS) return
+  if (wasInterrupted || handover || deferredPrompts.length > 0 || deferredSends.length > 0 || ownPrompts.size > 0) return
+  if (lastCallToAsk || isLastCallUnentered) {
+    endRing()
+    $.ui.toast('Ring dropped: a Last call is already under way.')
     return
   }
-  isLastCallRead = false
+  $.ui.toast(await ringNow($))
+}
+
+// Goon reads the answer again when it acts, so a marker that says Leave it cancels what it was told.
+async function cancelContinuation($: EngineInterface): Promise<string> {
+  ringMarker = { ...ringMarker!, choice: 'leave', answeredAt: Date.now() }
+  ringState = 'saved'
+  await writeLastCall($, ringMarker)
+  await refresh($)
+  return 'Ring: the continuation is cancelled. Ring again to be asked once more.'
+}
+
+function askAgain($: EngineInterface): string {
+  const marker: LastCall = { ...ringMarker!, choice: 'ask' }
+  ringState = 'asking'
+  void writeLastCall($, marker)
+    .then(() => askLastCall($, marker, true))
+    .catch(err => $.ui.log(`timelord: ${err}`, { to: 'debug' }))
+  return 'Ring: asking again.'
+}
+
+function endRing(): void {
+  ringState = 'idle'
+  ringArmedUntilMs = 0
+  ringMarker = undefined
+  ringPrompt = undefined
+}
+
+// The prompt that carried an idle Ring's note was refused: nothing read it, so nothing is asked.
+async function abandonRing($: EngineInterface): Promise<void> {
+  lastCallToAsk = undefined
+  endRing()
+  await helper($, ['rm', `${lastCallDir}/${sessionId}.json`])
+}
+
+// The note for Claude, the marker for the question, the subagents' note.
+async function deliverLastCall($: EngineInterface, near: SessionRateLimit | undefined, isRing: boolean, onRefused: () => Promise<void>, isInHook = false): Promise<void> {
+  const note = noteFor(mainModel, isRing)
+  const isIdle = !isTurnRunning // no turn reads an appended row: the note goes out as a prompt, after the marker is set
+  const transcriptPath = await $.session.info().then(info => info.transcriptPath, () => '')
+  const arm = async () => {
+    if (isRing && ringState !== 'pending') return // the Ring ended before its note entered the turn
+    isLastCallRead = false
+    if (!near?.resetsAt) return
+    lastCallToAsk = { sessionId, cwd, transcriptPath, kind: near.kind, percentUsed: near.percentUsed, resetsAt: near.resetsAt, notedAt: Date.now(), model: mainModel ?? '', choice: 'ask' }
+    await writeLastCall($, lastCallToAsk)
+  }
+  if (isIdle) {
+    await arm()
+    if (near?.resetsAt) ringPrompt = note
+    await submitOwn($, note, undefined, true)
+  } else {
+    // In your name, as Last call is your setting. Armed once the prompt has entered the turn: until then no request
+    // carries the note. From the step hook the send waits for the tick.
+    isLastCallUnentered = true
+    await sendUserWords($, note, {
+      isInHook,
+      isSteer: false,
+      onRefused: async () => {
+        isLastCallUnentered = false
+        await onRefused()
+      },
+      onEntered: async () => {
+        isLastCallUnentered = false
+        await arm()
+      },
+    })
+  }
   for (const agent of await $.agent.list().catch(() => [])) {
     if (agent.status !== 'running') continue
-    await $.session.send({ to: { agentId: agent.id }, text: SUBAGENT_NOTE }).catch(err => $.ui.log(`timelord: ${err}`, { to: 'debug' }))
+    await $.session.send({ to: { agentId: agent.id }, text: isRing ? RING_SUBAGENT_NOTE : SUBAGENT_NOTE }).catch(err => $.ui.log(`timelord: ${err}`, { to: 'debug' }))
   }
-  const transcriptPath = await $.session.info().then(info => info.transcriptPath, () => '')
-  lastCallToAsk = { sessionId, cwd, transcriptPath, kind: near.kind, percentUsed: near.percentUsed, resetsAt: near.resetsAt, notedAt: Date.now(), model: mainModel ?? '', choice: 'ask' }
-  await writeLastCall($, lastCallToAsk)
-  $.ui.toast(`Last call: ${limitLabel(near.kind)} at ${near.percentUsed}%. Claude is saving its work.`)
 }
 
 // A turn whose readings stay inside one whole point raises no measure: each main step reads them (a free call).
@@ -411,7 +611,7 @@ async function lastCallAtStep($: EngineInterface): Promise<void> {
   const usage = await $.session.usage().catch(() => undefined)
   if (!paths || !usage) return
   await learnFromReading($, usage.rateLimits)
-  await sendLastCall($, usage.rateLimits)
+  await sendLastCall($, usage.rateLimits, true)
 }
 
 // Both windows count the same usage, so their points move in a fixed ratio, measured between weekly crossings.
@@ -474,7 +674,7 @@ async function writeLastCall($: EngineInterface, marker: LastCall): Promise<void
 }
 
 // Asked once the main turn has ended; Goon reads the answer. Dismissed, or no one to ask: Leave it.
-async function askLastCall($: EngineInterface, marker: LastCall): Promise<void> {
+async function askLastCall($: EngineInterface, marker: LastCall, isRing = false): Promise<void> {
   const resetsAtMs = Date.parse(marker.resetsAt)
   const reply = await $.session.messages({ last: 1 }).catch(() => [])
   const said = Array.isArray(reply) ? (reply[0]?.text ?? '') : ''
@@ -484,16 +684,22 @@ async function askLastCall($: EngineInterface, marker: LastCall): Promise<void> 
   const isCacheWarm = resetsAtMs + RESUME_AFTER_RESET_MS < lastEndMs + cacheTtlS * 1000
   const question = lastCallQuestion(marker.kind, resetsAtMs, Date.now(), zoneName(), progressPath !== undefined)
   const answer = await $.ui.ask(question, { options: lastCallOptions(isCacheWarm, contextTokens), header: 'Last call' }).catch(() => LEAVE_IT)
-  await writeLastCall($, { ...marker, choice: choiceOf(answer), answeredAt: Date.now(), isCacheWarm, ...(progressPath ? { progressPath } : {}) })
+  const answered: LastCall = { ...marker, choice: choiceOf(answer), answeredAt: Date.now(), isCacheWarm, ...(progressPath ? { progressPath } : {}) }
+  await writeLastCall($, answered)
+  if (!isRing || ringState !== 'asking') return // a new turn since: the Ring is over
+  ringMarker = answered
+  ringState = answered.choice === 'leave' ? 'saved' : 'continuing'
+  if (paths) await refresh($)
 }
 
 // Without a hold there is nothing to wait for: the note joins the conversation and is read at the next request.
 async function sendLiveNote($: EngineInterface, note: string): Promise<NoteOutcome> {
   resetDraft()
-  const isSent = await appendToMain($, `${NOTE_HEADER_LIVE}\n${note}`)
-  if (isSent) $.ui.toast('Note sent. Claude reads it at its next step.')
+  const text = `${NOTE_HEADER_LIVE}\n${note}`
+  await sendUserWords($, text, { onRefused: () => keepRefused($, text) })
+  $.ui.toast('Note handed to Claude Code. Claude reads it at its next step.')
   await refresh($)
-  return isSent ? 'live' : 'refused'
+  return 'live'
 }
 
 // An O_APPEND write under the notes lock, so a claim or a `timelordctl note` in between loses nothing.
@@ -524,28 +730,30 @@ async function sendIdleNote($: EngineInterface, text: string): Promise<NoteOutco
 
 // Timelord's own prompts must not be taken for a message that notes could go in front of.
 // `notes` is what the band shows afterwards: a prompt Timelord sends never appears in the VS Code chat.
-async function submitOwn($: EngineInterface, text: string, notes?: string): Promise<void> {
+async function submitOwn($: EngineInterface, text: string, notes?: string, isUserWords = notes !== undefined): Promise<void> {
   ownPrompts.add(text)
   if (notes) {
     sentPrompt = notes
     await record($, `${NOTE_EMOJI} Steer note sent as a new prompt: ${notes}`)
   }
-  if (commandDepth > 0) deferredPrompts.push(text) // the engine refuses a submit from inside a command.run hook
-  else sendPrompt($, text)
+  if (commandDepth > 0) deferredPrompts.push({ text, isUserWords }) // the engine refuses a submit from inside a command.run hook
+  else sendPrompt($, text, isUserWords)
 }
 
-function sendPrompt($: EngineInterface, text: string): void {
-  void $.prompt.submit({ text }).catch(async err => {
+function sendPrompt($: EngineInterface, text: string, isUserWords: boolean): void {
+  void $.prompt.submit({ text, ...(isUserWords ? { asUser: true as const } : {}) }).catch(async err => {
     ownPrompts.delete(text)
     sentPrompt = null
     $.ui.toast(`Your prompt was not sent (${err}): ${text}`)
     await record($, `${NOTE_EMOJI} Prompt not sent (${err}): ${text}`)
+    if (text === ringPrompt) await abandonRing($)
     if (paths) await refresh($)
   })
 }
 
 function flushPrompts($: EngineInterface): void {
-  for (const text of deferredPrompts.splice(0)) sendPrompt($, text)
+  for (const { text, isUserWords } of deferredPrompts.splice(0)) sendPrompt($, text, isUserWords)
+  flushSends($)
 }
 
 async function toggleNote($: EngineInterface): Promise<void> {
@@ -555,6 +763,11 @@ async function toggleNote($: EngineInterface): Promise<void> {
   await refresh($)
   // A press leaves the focus ring on Steer, so autoFocus does not apply; a refusal only means typing starts with a click.
   if (isNoteOpen && bandRequestId) await $.ui.focus({ requestId: bandRequestId, key: NOTE_FIELD }).catch(() => undefined)
+}
+
+async function pressBell($: EngineInterface): Promise<void> {
+  const said = await pressRing($, false)
+  if (said) $.ui.toast(said)
 }
 
 async function toggleInfo($: EngineInterface): Promise<void> {
@@ -663,7 +876,7 @@ async function buildView($: EngineInterface, nowMs: number): Promise<View> {
     windowTotalMs: window.endsAtMs === null ? null : Math.max(1, window.endsAtMs - flagSinceMs),
     windowLabel: window.label, costText: costText(flag, contextTokens, window.label === 'prompt cache' && window.endsAtMs !== null && nowMs > window.endsAtMs, wasStoppedNow), notes: noteLines.length, noteLines, isPendingOpen: isPendingOpen && noteLines.length > 0,
     isTurnRunning, sentPrompt, armedFlag, armedUntilMs, freezeWindowS: freezeWindowSeconds, showInfo, showKeys, isNoteOpen, noteRows, noteDraft,
-    litArrow: nowMs < litArrowUntilMs ? litArrow : null,
+    litArrow: nowMs < litArrowUntilMs ? litArrow : null, ring: ringState, ringArmedUntilMs,
     holdPhase: flag !== 'hold' ? null : isTurnRunning && activeHolds === 0 ? 'draining' : 'held',
     stopPhase: flag !== 'stop' ? null : isStopping() ? 'draining' : 'stopped',
     willSendContinue: flag !== 'play' && wasInterrupted,
@@ -683,7 +896,7 @@ async function refresh($: EngineInterface): Promise<void> {
   await $.fs.write(paths!.state, JSON.stringify({ ...shown, sessionId, pid, pidStart, cwd, thawAtMs }))
 }
 
-async function readControl($: EngineInterface): Promise<{ flag: FlagId; seq: string; by: string } | null> {
+async function readControl($: EngineInterface): Promise<{ flag: FlagId | 'ring'; seq: string; by: string } | null> {
   if (!(await $.fs.exists(paths!.control))) return null
   try {
     return JSON.parse(await $.fs.read(paths!.control))
@@ -699,7 +912,11 @@ async function tick($: EngineInterface): Promise<void> {
     const control = await readControl($)
     if (control && control.seq !== lastControlSeq) {
       lastControlSeq = control.seq
-      if (control.flag === 'stop') await pressStop($, 'remote')
+      if (control.flag === 'ring') {
+        const said = await pressRing($, true)
+        if (said) $.ui.toast(said)
+      }
+      else if (control.flag === 'stop') await pressStop($, 'remote')
       else if (FLAGS.some(known => known.id === control.flag)) {
         await setFlag($, control.flag, control.by === 'auto-thaw' ? 'auto-thaw' : 'remote')
       }
@@ -717,6 +934,8 @@ async function tick($: EngineInterface): Promise<void> {
       handover = undefined
       await submitOwn($, notes, noteBody(notes))
     }
+    if (ringMarker && (ringState === 'continuing' || ringState === 'saved') && Date.parse(ringMarker.resetsAt) < nowMs) endRing()
+    await ringReserved($, nowMs)
     // A running tick means the session is not frozen: a Freeze past its thaw time lost its helper.
     if (flag === 'freeze' && thawAtMs !== null && (await $.clock.now()) > thawAtMs + FREEZE_GRACE_MS) {
       await setFlag($, 'hold', 'auto-thaw')
@@ -734,13 +953,13 @@ function stateOf(id: FlagId): string {
 
 const NOTE_RESULT: Record<NoteOutcome, string> = {
   prompt: 'sent as a new prompt',
-  live: 'sent; Claude reads it at its next step',
+  live: 'handed to Claude Code; Claude reads it at its next step',
   queued: 'queued; Claude reads it when you resume',
   refused: 'not delivered',
 }
-const COMMAND_USAGE = 'Use /timelord play, hold, pause, freeze or stop, or /timelord steer <note>.'
+const COMMAND_USAGE = 'Use /timelord play, hold, pause, freeze or stop, /timelord ring for Last call now, or /timelord steer <note>.'
 
-// `/timelord <state>` or `/timelord steer <note>`, in any casing; Freeze and Stop take the same second run as their buttons.
+// `/timelord <state>`, `/timelord ring` or `/timelord steer <note>`, in any casing; Freeze and Stop take the same second run as their buttons.
 async function runCommand($: EngineInterface, args: string): Promise<string> {
   const [first = '', ...rest] = args.trim().split(/\s+/)
   const word = first.toLowerCase()
@@ -752,6 +971,7 @@ async function runCommand($: EngineInterface, args: string): Promise<string> {
     const outcome = (await addNote($, note)) ?? 'refused'
     return `Steer note ${NOTE_RESULT[outcome]}: ${note}`
   }
+  if (word === 'ring' && rest.length === 0) return (await pressRing($, true)) ?? ''
   const target = rest.length === 0 ? FLAGS.find(known => known.id === word) : undefined
   if (!target) return `Unknown state "${args.trim()}". ${COMMAND_USAGE}`
   if (target.id === 'stop') return runStop($)
@@ -806,6 +1026,7 @@ async function setUp($: EngineInterface, sessionCwd: string, isTerminal: boolean
   lastCallWindows.clear()
   lastCallToAsk = undefined
   isLastCallRead = false
+  endRing()
   lastReading = firstCrossing = weeklyEdge = undefined
   ratio = asRatio(await $.store.get(RATIO_KEY))
   lastCallDir = `${(await $.env.get('CLAUDE_CONFIG_DIR')) ?? `${home}/.claude`}/last-call` // shared with Goon
@@ -822,9 +1043,12 @@ async function setUp($: EngineInterface, sessionCwd: string, isTerminal: boolean
   isPendingOpen = false
   handover = undefined
   deferredPrompts.length = 0
+  deferredSends.length = 0
+  isLastCallUnentered = false
   sentPrompt = null
   ownPrompts.clear()
   inflightNotes = []
+  queuedNotes = []
   showInfo = (await $.store.get(INFO_KEY)) === true
   showKeys = (await $.store.get(KEYS_KEY)) === true
   isNoteOpen = (await $.store.get(NOTE_OPEN_KEY)) !== false // shown until the person first hides it
@@ -859,8 +1083,8 @@ export const register: Register = (on, options) => {
     await $.command
       .register({
         name: 'timelord',
-        description: 'Set the Timelord state (play, hold, pause, freeze, stop) or steer Claude with a note',
-        argumentHint: '[play|hold|pause|freeze|stop|steer <note>]',
+        description: 'Set the Timelord state (play, hold, pause, freeze, stop), ring for Last call, or steer Claude with a note',
+        argumentHint: '[play|hold|pause|freeze|stop|ring|steer <note>]',
         immediate: true,
       })
       .catch(err => $.ui.log(`/timelord is not available: ${err}`))
@@ -877,6 +1101,7 @@ export const register: Register = (on, options) => {
         flag = 'play'
         await thawTools($)
       }
+      for (const send of deferredSends.splice(0)) if (send.isRequeued) await keepQueued($, send.text)
       await helper($, ['rm', paths.state, paths.held], 2000)
       paths = undefined
     }
@@ -888,6 +1113,7 @@ export const register: Register = (on, options) => {
       mainTurnId = e.turnId
       isTurnRunning = true
       wasInterrupted = false
+      if (ringState === 'asking' || ringState === 'continuing' || ringState === 'saved') endRing() // work went on: the Ring is over
     }
     return next(e)
   })
@@ -904,11 +1130,27 @@ export const register: Register = (on, options) => {
       if (e.reason === 'answer' || e.reason === 'aborted') await clearInflight($)
       // A turn cut by the limit itself is Goon's own case. A note no request carried yet waits for the next turn.
       const marker = lastCallToAsk
-      if (e.reason === 'error') lastCallToAsk = undefined
-      else if (marker && isLastCallRead) {
+      if (e.reason === 'error') {
         lastCallToAsk = undefined
-        void askLastCall($, marker).catch(err => $.ui.log(`timelord: ${err}`, { to: 'debug' }))
+        if (ringState === 'pending') {
+          endRing()
+          await refresh($)
+        }
+      } else if (marker && isLastCallRead) {
+        lastCallToAsk = undefined
+        const isRing = ringState === 'pending'
+        if (isRing) {
+          ringState = 'asking'
+          ringPrompt = undefined
+        }
+        void askLastCall($, marker, isRing).catch(err => $.ui.log(`timelord: ${err}`, { to: 'debug' }))
+        if (isRing) await refresh($)
+      } else if (e.reason === 'aborted' && ringState === 'pending' && marker === undefined) {
+        // Stopped before the Ring's note entered the turn: the engine may never answer for it, so nothing waits on it.
+        await abandonRing($)
+        await refresh($)
       }
+      isLastCallUnentered = false
       if (sentPrompt !== null && paths) {
         sentPrompt = null
         await refresh($)
@@ -952,7 +1194,7 @@ export const register: Register = (on, options) => {
       const isResumed = !next.signal.aborted && flag !== 'stop'
       const notes = isResumed ? await claimNotes($) : undefined
       if (notes && e.agentId !== undefined) {
-        if (!(await appendToMain($, notes, true))) await requeueNotes($, notes)
+        await sendUserWords($, notes, { isRequeued: true, isInHook: true, onRefused: () => requeueNotes($, notes) })
       } else if (notes) {
         // The request is already built and cannot take a new row: cancel it unsent, resubmit with the note.
         void $.turn.abort({ turnId: e.turnId }).catch(err => $.ui.log(`resubmit failed: ${err}`))
@@ -967,6 +1209,12 @@ export const register: Register = (on, options) => {
       return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null }
     }
     if (e.agentId === undefined) isLastCallRead = carriesLastCall // only now is the request sure to be sent
+    if (e.agentId === undefined && isLastCallRead && ringPrompt !== undefined && lastCallToAsk) {
+      // An idle Ring wrote its marker before the prompt that started this turn, and Goon drops a marker older than its turn.
+      ringPrompt = undefined
+      lastCallToAsk = { ...lastCallToAsk, notedAt: Date.now() }
+      await writeLastCall($, lastCallToAsk)
+    }
     if (e.agentId === undefined) await clearInflight($) // this request carries the notes appended so far
     if (e.agentId === undefined) await lastCallAtStep($)
     openStreams++
@@ -989,7 +1237,7 @@ export const register: Register = (on, options) => {
       return { deny: 'Not run: the session was paused before this tool started. Run it again if it is still needed.' }
     }
     if (e.agentId === undefined && flag === 'stop') return { deny: STOPPED_TOOL } // a subagent's run goes on
-    if (e.tool === 'Bash' || e.tool === 'PowerShell') toolEndsAtMs.set(e.tool_use_id, Date.now() + (e.timeout ?? BASH_DEFAULT_TIMEOUT_MS))
+    if (SHELL_TOOLS.includes(e.tool)) toolEndsAtMs.set(e.tool_use_id, Date.now() + ((e as { timeout?: number }).timeout ?? BASH_DEFAULT_TIMEOUT_MS))
     let ran
     try {
       ran = await next(e)
@@ -1003,12 +1251,8 @@ export const register: Register = (on, options) => {
     if ((await isHeld($)) || next.signal.aborted || flag === 'stop') return ran
     const notes = await claimNotes($)
     if (!notes) return ran
-    if (e.agentId !== undefined) {
-      if (!(await appendToMain($, notes, true))) await requeueNotes($, notes)
-      return ran
-    }
-    await logNotes($, notes, 'beside the tool result')
-    return { ...ran, context: [...(ran.context ?? []), notes] }
+    await sendUserWords($, notes, { isRequeued: true, isInHook: true, onRefused: () => requeueNotes($, notes) })
+    return ran
   })
 
   // The rate-limit windows come from the headers of responses the session gets anyway: no request of its own.
@@ -1030,12 +1274,19 @@ export const register: Register = (on, options) => {
     const pending =
       shown.notes > 0 ? (
         <Button key="pending" dimColor={shown.isPendingOpen} onPress={() => togglePending($)}>
-          {shown.showInfo ? padToEm(`${shown.notes} pending`, ACTION_EM) : `${shown.notes} pending`}
+          {shown.showInfo ? padToEm(`${shown.notes} queued`, QUEUED_EM) : `${shown.notes} queued`}
         </Button>
       ) : null
     const steerButton = (
       <Button key="addnote" hotkey={NOTE_KEY} dimColor={!shown.isNoteOpen} onPress={() => toggleNote($)}>
-        {shown.showInfo ? padToEm(NOTE_LABEL, ACTION_EM) : NOTE_EMOJI}
+        {NOTE_EMOJI}
+      </Button>
+    )
+    const isRingBlinking = shown.ring === 'reserved' || shown.ring === 'pending'
+    const isRingFilled = shown.ring === 'continuing' || (isRingBlinking && Math.floor(shown.nowMs / 1000) % 2 === 0)
+    const ringButton = (
+      <Button key="ring" hotkey={RING_KEY} dimColor={!isRingFilled} onPress={() => pressBell($)}>
+        {RING_EMOJI}
       </Button>
     )
     const noteRoom = e.props.bodyColumns - shown.noteLines.length * (NOTE_ITEM_CHROME + 2)
@@ -1049,6 +1300,11 @@ export const register: Register = (on, options) => {
         <Text bold>
           Press ❄️ again to freeze this whole session for up to {formatLeft(shown.freezeWindowS * 1000)}. Thaw early:
           timelordctl thaw {shown.sessionShort}
+        </Text>
+      ) : shown.nowMs < shown.ringArmedUntilMs ? (
+        <Text bold>
+          Press {RING_EMOJI} again to ring for Last call: Claude saves its work and stops, then you choose what to do at the
+          reset{shown.flag === 'play' ? '' : '. It rings when Timelord is back on Play'}.
         </Text>
       ) : shown.stopPhase === 'draining' ? (
         <Text bold>Stopping after the running step. Press ⏹️ again to stop now: {STOP_NOW_TEXT}</Text>
@@ -1108,14 +1364,23 @@ export const register: Register = (on, options) => {
         {keyHint(NOTE_KEY.toUpperCase())}
       </Box>
     )
-    // Info mode spreads the three groups to the band's edges, so both gaps match and Steer ends where ℹ️ begins.
-    // Compact mode gives the two ends the same room, so the slider is centered in the band; pending sits left of Steer.
+    const ring = (
+      <Box key="col-ring" flexDirection="column" alignItems="center" flexShrink={0}>
+        {ringButton}
+        {keyHint(RING_KEY.toUpperCase())}
+      </Box>
+    )
+    // Info mode spreads the three groups to the band's edges, the bell and Steer mirroring ℹ️ and ⌨️, so the slider is
+    // centered, and the queued button below them is as wide as the two. Compact mode gives the two ends the same room; the queued button sits between the bell and Steer.
     const rowPending = shown.showInfo ? pending : null
     const header = shown.showInfo ? (
       <Box flexDirection="row" flexWrap="wrap" justifyContent="space-between" columnGap={gap}>
         {controls}
         {slider}
-        {steer}
+        <Box flexDirection="row" flexShrink={0} gap={gap}>
+          {ring}
+          {steer}
+        </Box>
       </Box>
     ) : (
       <Box flexDirection="row" flexWrap="wrap" columnGap={gap}>
@@ -1124,6 +1389,7 @@ export const register: Register = (on, options) => {
         </Box>
         {slider}
         <Box flexDirection="row" justifyContent="flex-end" width={0} minWidth={SIDE_COMPACT_CH} flexGrow={1} columnGap={gap}>
+          {ring}
           {pending}
           {steer}
         </Box>

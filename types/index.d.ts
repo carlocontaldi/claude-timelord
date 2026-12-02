@@ -1,5 +1,8 @@
 export type FlagId = 'play' | 'hold' | 'pause' | 'freeze' | 'stop'
 
+// The bell: reserved outside Play, pending until the question, asking while it is open, then continuing or saved.
+export type RingState = 'idle' | 'reserved' | 'pending' | 'asking' | 'continuing' | 'saved'
+
 export type View = {
   flag: FlagId
   sinceMs: number
@@ -22,6 +25,8 @@ export type View = {
   armedFlag: FlagId | null
   armedUntilMs: number
   litArrow: 'softer' | 'harder' | null
+  ring: RingState
+  ringArmedUntilMs: number
   freezeWindowS: number
   holdPhase: 'draining' | 'held' | null
   stopPhase: 'draining' | 'stopped' | null

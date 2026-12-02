@@ -1,4 +1,6 @@
-// Last call: the note a session gets near a usage limit, and the question Timelord asks once Claude has stopped.
+// Last call: the note a session gets near a usage limit (or when the user rings for it), and the question Timelord asks once Claude has stopped.
+
+import type { SessionRateLimit } from 'claude-code'
 
 export const LAST_CALL_PERCENT_DEFAULT = 99
 export const RESUME_HERE = 'Resume here'
@@ -7,6 +9,7 @@ export const LEAVE_IT = 'Leave it'
 const WARM_HINT = ' (cache still warm: cheapest)'
 
 const HEADER = 'Last call, a note from the user sent by Timelord: usage limit almost reached.'
+const RING_HEADER = 'Last call, a note from the user sent by Timelord: the user asked you to save your work now.'
 // Opus and Fable weigh a goal well; Sonnet and Haiku follow numbered steps more reliably.
 const GOAL_NOTE =
   "Stop at the next safe point: finish or undo the edit in progress. Then update the task's PROGRESS.md (create it " +
@@ -19,8 +22,9 @@ const STEPS_NOTE =
   'Do these steps, then stop. 1. Finish or undo the edit in progress. 2. Update PROGRESS.md (create it if missing) ' +
   'with: Done, Next, Decisions, What did not work, Files, Open questions; facts only. 3. End your reply with one line: the ' +
   'absolute path of PROGRESS.md. Start nothing else.'
-export const SUBAGENT_NOTE =
-  'Usage limit almost reached. Stop now: return what you have, marked incomplete, and what is left. Start nothing new.'
+const SUBAGENT_STOP = 'Stop now: return what you have, marked incomplete, and what is left. Start nothing new.'
+export const SUBAGENT_NOTE = `Usage limit almost reached. ${SUBAGENT_STOP}`
+export const RING_SUBAGENT_NOTE = `The user asked to wrap up. ${SUBAGENT_STOP}`
 
 const LABELS: Record<string, string> = { five_hour: '5-hour limit', seven_day: 'weekly limit', spend_limit: 'spend limit' }
 const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
@@ -33,8 +37,13 @@ export function limitLabel(kind: string): string {
   return LABELS[kind] ?? kind.replaceAll('_', ' ')
 }
 
-export function noteFor(model: string | undefined): string {
-  return `${HEADER}\n${/haiku|sonnet/i.test(model ?? '') ? STEPS_NOTE : GOAL_NOTE}`
+export function noteFor(model: string | undefined, isRing = false): string {
+  return `${isRing ? RING_HEADER : HEADER}\n${/haiku|sonnet/i.test(model ?? '') ? STEPS_NOTE : GOAL_NOTE}`
+}
+
+// The window a Ring asks about: the one closest to its limit that has a reset time to ask about.
+export function fullestWindow(limits: readonly SessionRateLimit[]): SessionRateLimit | undefined {
+  return limits.filter(window => window.resetsAt !== undefined).sort((a, b) => b.percentUsed - a.percentUsed)[0]
 }
 
 // Local time, as Claude Code states a reset: "at 21:30", "tomorrow at 03:00", "on Friday at 03:00", "on 15 January at 03:00".
