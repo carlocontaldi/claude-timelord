@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { choiceOf, isTightEdge, isWeeklyDue, lastCallOptions, lastCallQuestion, pathOnLastLine, ratioBetween, resetPhrase, weeklyPercent } from './lastcall'
+import { choiceOf, fullestWindow, isTightEdge, isWeeklyDue, lastCallOptions, lastCallQuestion, noteFor, pathOnLastLine, ratioBetween, resetPhrase, weeklyPercent } from './lastcall'
 import type { Reading } from './lastcall'
 
 // Local times, so the phrases hold in any time zone the tests run in.
@@ -78,4 +78,21 @@ test('the weekly Last call fires at once with no crossing seen, no ratio, a 5-ho
   expect(isWeeklyDue(reading(2, 99, 'h2'), 99, reading(40, 99), 5.9)).toBe(true)
   expect(isWeeklyDue(reading(40, 99, 'h1', 'w2'), 99, reading(40, 99), 5.9)).toBe(true)
   expect(isWeeklyDue(reading(40, 99), 99, reading(40, 99), 1.5)).toBe(true)
+})
+
+test('a Ring note says the user asked, not that a limit is near', async () => {
+  expect(noteFor('claude-opus-5-5', true)).toMatch(/^Last call, a note from the user sent by Timelord: the user asked you to save your work now\.\n/)
+  expect(noteFor('claude-opus-5-5')).toContain('usage limit almost reached')
+  expect(noteFor('claude-haiku-5-5', true)).toContain('Do these steps, then stop.')
+})
+
+test('a Ring asks about the fullest window that has a reset time', async () => {
+  const windows = [
+    { kind: 'five_hour', percentUsed: 40, resetsAt: 'a' },
+    { kind: 'seven_day', percentUsed: 70, resetsAt: 'b' },
+    { kind: 'spend_limit', percentUsed: 90 },
+  ]
+  expect(fullestWindow(windows)?.kind).toBe('seven_day')
+  expect(fullestWindow([{ kind: 'five_hour', percentUsed: 5 }])).toBeUndefined()
+  expect(fullestWindow([])).toBeUndefined()
 })

@@ -209,5 +209,25 @@ class FileWorkTest(unittest.TestCase):
         self.assertEqual(waiter.wait(timeout=5), 0)
 
 
+class RingTest(unittest.TestCase):
+    def test_ring_writes_a_control_file_and_no_note(self):
+        with tempfile.TemporaryDirectory() as folder:
+            sessions = Path(folder) / 'sessions'
+            sessions.mkdir()
+            (sessions / f'{SESSION}.json').write_text('{}')
+            env = {**os.environ, 'TIMELORD_DIR': folder}
+            subprocess.run([sys.executable, ctl.__file__, 'ring', SESSION[:8]], env=env, check=True, timeout=10)
+            control = json.loads((Path(folder) / 'control' / f'{SESSION}.json').read_text())
+            self.assertEqual((control['flag'], control['by']), ('ring', 'cli'))
+            self.assertFalse((Path(folder) / 'notes').exists())
+
+    def test_a_frozen_session_cannot_ring_and_nothing_is_written(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {'TIMELORD_DIR': folder}):
+            ctl.write_json(ctl.frozen_path(SESSION, 'freeze'), {'members': []})
+            with self.assertRaises(SystemExit):
+                ctl.ring(SESSION)
+            self.assertFalse((Path(folder) / 'control' / f'{SESSION}.json').exists())
+
+
 if __name__ == '__main__':
     unittest.main()
