@@ -67,8 +67,9 @@ claude plugin install timelord --marketplace carlocontaldi/claude-timelord
 ### Keys and mouse
 
 Click a state, or `◀` and `▶` to slide one step. From the keyboard, `ctrl+x tab` focuses the band. Then `A S D F G` pick
-Play, Hold, Pause, Freeze and Stop, `B` presses the bell, `M` opens the Steer box, and `←`, `→` and Enter move along the
-slider and pick. The letters work only while the band has focus, so typing in the prompt is never affected.
+Play, Hold, Pause, Freeze and Stop, `B` opens the Steer box, `N` the queued notes, `M` presses the bell, and `←`, `→`
+and Enter move along the slider and pick. The letters work only while the band has focus, so typing in the prompt is
+never affected.
 
 These keys are for the terminal: the VS Code panel (2.1.332) draws no button hotkeys and ignores focus requests, so use
 the mouse there.
@@ -109,7 +110,7 @@ Both choices start hidden and are kept between sessions.
 
 In every state, a box under the band's buttons takes a note that Claude reads mid-run. It is shown at first, and `📨`
 hides it and shows it again; the choice is kept between sessions. Enter sends the note, and the box stays for the next
-one. In the terminal, showing the box with `📨`, or with `M` while the band is focused, puts the cursor in it, and the
+one. In the terminal, showing the box with `📨`, or with `B` while the band is focused, puts the cursor in it, and the
 box grows a row for each line the text wraps. In the VS Code panel, click the box to type; it is a one-line box, so a
 note longer than the box shows again, wrapped and dim, above it.
 
