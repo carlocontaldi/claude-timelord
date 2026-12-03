@@ -1481,10 +1481,10 @@ export const register: Register = (on, options) => {
       armed === 'freeze' && shown.freezeWindowS === 0 ? (
         <Text bold>Press ❄️ again to hold: {TOO_LITTLE_TO_FREEZE}</Text>
       ) : armed === 'freeze' ? (
-        <Text bold>
-          Press ❄️ again to freeze this whole session for up to {formatLeft(shown.freezeWindowS * 1000)}. Thaw early:
-          timelordctl thaw {shown.sessionShort}
-        </Text>
+        <Box flexDirection="column">
+          <Text bold wrap="truncate-end">Press ❄️ again to freeze this whole session for up to {formatLeft(shown.freezeWindowS * 1000)}.</Text>
+          <Text bold wrap="truncate-end">Thaw early: timelordctl thaw {shown.sessionShort}</Text>
+        </Box>
       ) : shown.nowMs < shown.ringArmedUntilMs ? (
         <Text bold>
           Press {RING_EMOJI} again to ring for Last call: Claude saves its work and stops, then you choose what to do at the
@@ -1493,11 +1493,15 @@ export const register: Register = (on, options) => {
       ) : shown.stopPhase === 'draining' ? (
         <Text bold>Stopping after the running step. Press ⏹️ again to stop now: {STOP_NOW_TEXT}</Text>
       ) : shown.showInfo ? (
-        <Text maxLines={2}>
-          <Text bold>{current.does}</Text>
-          {shown.costText ? <Text dimColor italic> {shown.costText}</Text> : null}
-          {shown.willSendContinue ? <Text dimColor italic> Play sends "{RESUME_PROMPT}"</Text> : null}
-        </Text>
+        <Box flexDirection="column">
+          <Text bold wrap="truncate-end">{current.does}</Text>
+          {shown.costText || shown.willSendContinue ? (
+            <Text dimColor italic wrap="truncate-end">
+              {shown.costText}
+              {shown.willSendContinue ? `${shown.costText ? ' ' : ''}Play sends "${RESUME_PROMPT}"` : ''}
+            </Text>
+          ) : null}
+        </Box>
       ) : null
     const controls = (
       <Box flexDirection="column" alignItems="flex-start" flexShrink={0}>

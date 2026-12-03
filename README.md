@@ -98,8 +98,8 @@ Steer box opens below them, and the queued notes below the box.
   outlines while off (the bell: see [Ring](#ring)); `◀` and `▶` are outlines, filled for about a second after a press.
 - **Countdown.** The band always shows the free window: the time a pause can last before resuming costs extra tokens. It
   ends when the first prompt cache runs out, the main conversation's or a running subagent's.
-- **`ℹ️`.** The state buttons show only their emoji until you press `ℹ️`, which also shows a line, two rows at most,
-  that says what the state in force does and what resuming costs, with a token estimate for going past the window.
+- **`ℹ️`.** The state buttons show only their emoji until you press `ℹ️`, which also shows two lines that never wrap:
+  what the state in force does (bold), then what resuming costs (italic), with a token estimate (≈) for going past the window.
 - **`🔔`.** Rings for Last call (see [Ring](#ring)); `📨` opens the Steer box.
 - **`⌨️`.** Shows a row of keys under the buttons: `Ctrl · X · ⇥` at the left (Ctrl+X, then Tab), then the key of each
   button. The arrow keys `←` and `→` sit under the two arrows.
