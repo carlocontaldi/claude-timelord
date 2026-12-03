@@ -35,6 +35,9 @@ export const FLAGS: readonly Flag[] = [
   },
 ] // fmt: skip
 
+// Stop once the turn has ended.
+export const STOPPED_DOES = 'Ends the turn after the running step.'
+
 // Hold has landed once nothing is still running: its sand has run through.
 export const HELD = { emoji: '⌛', color: 'yellow', chipText: 'black' } as const
 

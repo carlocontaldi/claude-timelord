@@ -57,7 +57,6 @@ export function costText(flag: FlagId, contextTokens: number, isCacheGone = fals
 const MIN_NOTE_CHARS = 8
 const NOTE_SEND_CELLS = 14 // room the Send button leaves out of a field's row
 export const NOTE_MAX_ROWS = 8
-const NBSP = '\u00a0'
 
 /** Characters of text that fit on one row of the note field. */
 export function noteRowChars(columns: number): number {
@@ -69,23 +68,6 @@ export function noteRowsFor(text: string, columns: number): number {
   const usable = noteRowChars(columns)
   const rows = text.split('\n').reduce((sum, line) => sum + Math.max(1, Math.ceil(line.length / usable)), 0)
   return Math.min(NOTE_MAX_ROWS, rows)
-}
-
-// Rough widths in em of a sans-serif UI font; a Button's width cannot be set, so labels are padded to match.
-export const NBSP_EM = 0.27 // one padding unit: a no-break space, about 4 px at 13 to 15 px text
-const EM: Record<string, number> = { ' ': NBSP_EM, [NBSP]: NBSP_EM, S: 0.53, t: 0.35, e: 0.54, r: 0.37, p: 0.58, n: 0.58, d: 0.59, i: 0.24, g: 0.58 }
-const EM_OTHER = 0.55
-const EM_EMOJI = 1.25
-
-export function emOf(text: string): number {
-  return [...text].reduce((sum, char) => sum + (char.codePointAt(0)! > 0x2000 ? EM_EMOJI : (EM[char] ?? EM_OTHER)), 0)
-}
-
-/** Pads a label with no-break spaces, half before and half after, up to `targetEm`. */
-export function padToEm(text: string, targetEm: number): string {
-  const gap = Math.max(0, Math.round((targetEm - emOf(text)) / NBSP_EM))
-  const before = Math.floor(gap / 2)
-  return NBSP.repeat(before) + text + NBSP.repeat(gap - before)
 }
 
 /** Room for each note: an equal share of what is left, where a shorter note hands its spare to the others. */

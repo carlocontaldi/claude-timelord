@@ -2,10 +2,10 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, SessionRateLimit } from 'claude-code'
 
 import type { FlagId, RingState, View } from '../types'
-import { FLAGS, HELD, BAND_KEYS, flagById, neighbour } from './flags'
+import { FLAGS, HELD, BAND_KEYS, STOPPED_DOES, flagById, neighbour } from './flags'
 import type { Flag } from './flags'
 import {
-  FREEZE_MIN_S, RAISED_STREAM_STALL_SAFE_S, STREAM_STALL_SAFE_S, costText, formatLeft, freeWindow, freezeWindowS, NOTE_MAX_ROWS, NBSP_EM, emOf, noteRowsFor, noteRowChars, noteShares, padToEm,
+  FREEZE_MIN_S, RAISED_STREAM_STALL_SAFE_S, STREAM_STALL_SAFE_S, costText, formatLeft, freeWindow, freezeWindowS, NOTE_MAX_ROWS, noteRowsFor, noteRowChars, noteShares,
 } from './window' // fmt: skip
 import {
   LAST_CALL_PERCENT_DEFAULT, LEAVE_IT, RING_SUBAGENT_NOTE, SUBAGENT_NOTE, choiceOf, fullestWindow, isSameWindows, isTightEdge, isWeeklyDue, lastCallOptions, lastCallQuestion, limitLabel, noteFor, pathOnLastLine, ratioBetween, weeklyPercent, zoneName,
@@ -72,8 +72,10 @@ const NOTE_KEY = 'm'
 const NOTE_FIELD = 'note'
 const RING_EMOJI = '🔔'
 const RING_KEY = 'b'
-const QUEUED_EM = emOf(`${RING_EMOJI}${NOTE_EMOJI}`) + 1.5 // the label of queued notes spans the bell and Steer: their chrome and gap, an estimate
-const SIDE_COMPACT_CH = 10 // both ends of the compact band keep this much, so the slider is centered in the band
+const QUEUE_EMPTY_EMOJI = '📫'
+const QUEUE_FULL_EMOJI = '📬'
+const SEND_LABEL = 'Send'
+const HAIR_SPACE = '\u200a' // the narrowest space: the panel's Send button one step wider, the least a label can grow
 const NOTE_PLACEHOLDER = 'Steer Claude: held now, delivered when you resume'
 const NOTE_PLACEHOLDER_LIVE = 'Steer Claude: sent now, delivered at the next step'
 const NOTE_ITEM_CHROME = 6 // cells a discard button and its gap take
@@ -239,6 +241,7 @@ async function holdWhileHeld($: EngineInterface, signal: AbortSignal, where: str
 
 // Hold blinks green while the current step is still running and turns yellow once it has landed.
 function look(f: Flag, shown: View): Flag {
+  if (f.id === 'stop' && shown.stopPhase === 'stopped') return { ...f, does: STOPPED_DOES } // a second press has nothing left to stop
   return f.id === 'hold' && shown.holdPhase === 'held' ? { ...f, ...HELD } : f
 }
 
@@ -1101,12 +1104,6 @@ async function tick($: EngineInterface): Promise<void> {
   }
 }
 
-// One no-break space each side beyond its text (the panel sets no font size); in info mode as wide as the bell and Steer.
-function queuedLabel(notes: number, isInfo: boolean): string {
-  const label = `${notes} queued`
-  return padToEm(label, Math.max(isInfo ? QUEUED_EM : 0, emOf(label) + 2 * NBSP_EM))
-}
-
 function stateOf(id: FlagId): string {
   const { emoji, name } = flagById(id)
   return `${emoji} ${name}`
@@ -1458,12 +1455,11 @@ export const register: Register = (on, options) => {
     const isBlinkDim = isWindingDown && Math.floor(shown.nowMs / 1000) % 2 === 1
     const leftMs = shown.windowEndsAtMs === null ? null : shown.windowEndsAtMs - shown.nowMs
     const armed = shown.nowMs < shown.armedUntilMs ? shown.armedFlag : null
-    const pending =
-      shown.notes > 0 ? (
-        <Button key="pending" dimColor={shown.isPendingOpen} onPress={() => togglePending($)}>
-          {queuedLabel(shown.notes, shown.showInfo)}
-        </Button>
-      ) : null
+    const queueButton = (
+      <Button key="pending" dimColor={shown.notes === 0 || shown.isPendingOpen} onPress={() => togglePending($)}>
+        {shown.notes > 0 ? QUEUE_FULL_EMOJI : QUEUE_EMPTY_EMOJI}
+      </Button>
+    )
     const steerButton = (
       <Button key="addnote" hotkey={NOTE_KEY} dimColor={!shown.isNoteOpen} onPress={() => toggleNote($)}>
         {NOTE_EMOJI}
@@ -1557,28 +1553,18 @@ export const register: Register = (on, options) => {
         {keyHint(RING_KEY.toUpperCase())}
       </Box>
     )
-    // Info mode spreads the three groups to the band's edges, the bell and Steer mirroring ℹ️ and ⌨️, so the slider is
-    // centered, and the queued button above them is as wide as the two. Compact mode gives the two ends the same room; the queued button sits between the bell and Steer.
-    const rowPending = shown.showInfo ? pending : null
-    const header = shown.showInfo ? (
+    // One row: ℹ️ ⌨️, the slider, then Steer, the queue and the bell, with the slider as far from each end group as from
+    // the other, so it sits a little left of the middle.
+    const header = (
       <Box flexDirection="row" flexWrap="wrap" justifyContent="space-between" columnGap={gap}>
         {controls}
         {slider}
         <Box flexDirection="row" flexShrink={0} gap={gap}>
-          {ring}
           {steer}
-        </Box>
-      </Box>
-    ) : (
-      <Box flexDirection="row" flexWrap="wrap" columnGap={gap}>
-        <Box width={0} minWidth={SIDE_COMPACT_CH} flexGrow={1}>
-          {controls}
-        </Box>
-        {slider}
-        <Box flexDirection="row" justifyContent="flex-end" width={0} minWidth={SIDE_COMPACT_CH} flexGrow={1} columnGap={gap}>
+          <Box key="col-queue" flexDirection="column" alignItems="center" flexShrink={0}>
+            {queueButton}
+          </Box>
           {ring}
-          {pending}
-          {steer}
         </Box>
       </Box>
     )
@@ -1592,8 +1578,7 @@ export const register: Register = (on, options) => {
           color={current.color}
         />
       ) : null
-    // Text at the top, the buttons at the bottom with the countdown and the queued button just above them; the note
-    // field opens below the buttons.
+    // Text at the top, the countdown directly above the buttons; the note field, then the queued notes, below them.
     return (
       <Box flexDirection="column">
         {status}
@@ -1602,6 +1587,23 @@ export const register: Register = (on, options) => {
           <Text dimColor maxLines={2}>
             Sent as a new prompt: {shown.sentPrompt}
           </Text>
+        ) : null}
+        {countdown}
+        {header}
+        {shown.isNoteOpen && e.surface !== 'terminal' && shown.noteDraft.length > noteRowChars(e.props.bodyColumns) ? (
+          <Text dimColor maxLines={NOTE_MAX_ROWS}>
+            {shown.noteDraft}
+          </Text>
+        ) : null}
+        {shown.isNoteOpen ? (
+          <Input
+            key={NOTE_FIELD}
+            placeholder={shown.flag === 'play' ? NOTE_PLACEHOLDER_LIVE : NOTE_PLACEHOLDER}
+            submitLabel={e.surface === 'terminal' ? SEND_LABEL : `${HAIR_SPACE}${SEND_LABEL}${HAIR_SPACE}`}
+            rows={shown.noteRows}
+            onInput={value => trackDraft($, value, e.props.bodyColumns)}
+            onSubmit={value => addNote($, value)}
+          />
         ) : null}
         {shown.isPendingOpen ? (
           <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
@@ -1614,30 +1616,6 @@ export const register: Register = (on, options) => {
               </Box>
             ))}
           </Box>
-        ) : null}
-        {countdown || rowPending ? (
-          <Box flexDirection="row" flexWrap="nowrap" columnGap={2} alignItems="flex-end">
-            <Box flexGrow={1} flexShrink={1}>
-              {countdown}
-            </Box>
-            {rowPending ? <Box flexShrink={0}>{rowPending}</Box> : null}
-          </Box>
-        ) : null}
-        {header}
-        {shown.isNoteOpen && e.surface !== 'terminal' && shown.noteDraft.length > noteRowChars(e.props.bodyColumns) ? (
-          <Text dimColor maxLines={NOTE_MAX_ROWS}>
-            {shown.noteDraft}
-          </Text>
-        ) : null}
-        {shown.isNoteOpen ? (
-          <Input
-            key={NOTE_FIELD}
-            placeholder={shown.flag === 'play' ? NOTE_PLACEHOLDER_LIVE : NOTE_PLACEHOLDER}
-            submitLabel="Send"
-            rows={shown.noteRows}
-            onInput={value => trackDraft($, value, e.props.bodyColumns)}
-            onSubmit={value => addNote($, value)}
-          />
         ) : null}
       </Box>
     )
