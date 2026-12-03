@@ -68,10 +68,11 @@ const AUTOMATED_ORIGINS = ['task-notification', 'scheduled-trigger', 'peer']
 const KEYS_KEY = 'showKeys'
 const NOTE_OPEN_KEY = 'showNote'
 const NOTE_EMOJI = '📨'
-const NOTE_KEY = 'm'
+const NOTE_KEY = 'b'
 const NOTE_FIELD = 'note'
 const RING_EMOJI = '🔔'
-const RING_KEY = 'b'
+const RING_KEY = 'm'
+const QUEUE_KEY = 'n'
 const QUEUE_EMPTY_EMOJI = '📫'
 const QUEUE_FULL_EMOJI = '📬'
 const SEND_LABEL = 'Send'
@@ -1456,7 +1457,7 @@ export const register: Register = (on, options) => {
     const leftMs = shown.windowEndsAtMs === null ? null : shown.windowEndsAtMs - shown.nowMs
     const armed = shown.nowMs < shown.armedUntilMs ? shown.armedFlag : null
     const queueButton = (
-      <Button key="pending" dimColor={shown.notes === 0 || shown.isPendingOpen} onPress={() => togglePending($)}>
+      <Button key="pending" hotkey={QUEUE_KEY} dimColor={shown.notes === 0 || shown.isPendingOpen} onPress={() => togglePending($)}>
         {shown.notes > 0 ? QUEUE_FULL_EMOJI : QUEUE_EMPTY_EMOJI}
       </Button>
     )
@@ -1474,7 +1475,7 @@ export const register: Register = (on, options) => {
     )
     const noteRoom = e.props.bodyColumns - shown.noteLines.length * (NOTE_ITEM_CHROME + 2)
     const noteWidths = noteShares(shown.noteLines.map(line => line.length), noteRoom)
-    const gap = shown.showInfo ? 0.5 : 1 // info mode needs the room to fit Steer on one row
+    const gap = shown.showInfo ? 0.25 : 1 // info mode needs the room to fit every button on one row (a 670 px panel did not at 0.5)
     const keyHint = (text: string) => (shown.showKeys ? <Text dimColor>{text}</Text> : null)
     const status =
       armed === 'freeze' && shown.freezeWindowS === 0 ? (
@@ -1556,13 +1557,14 @@ export const register: Register = (on, options) => {
     // One row: ℹ️ ⌨️, the slider, then Steer, the queue and the bell, with the slider as far from each end group as from
     // the other, so it sits a little left of the middle.
     const header = (
-      <Box flexDirection="row" flexWrap="wrap" justifyContent="space-between" columnGap={gap}>
+      <Box flexDirection="row" flexWrap="nowrap" justifyContent="space-between" columnGap={gap}>
         {controls}
         {slider}
         <Box flexDirection="row" flexShrink={0} gap={gap}>
           {steer}
           <Box key="col-queue" flexDirection="column" alignItems="center" flexShrink={0}>
             {queueButton}
+            {keyHint(QUEUE_KEY.toUpperCase())}
           </Box>
           {ring}
         </Box>
