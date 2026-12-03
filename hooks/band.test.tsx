@@ -143,12 +143,12 @@ for (const surface of ['terminal', 'vscode'] as const) {
     await full.unmount()
   })
 
-  test(`with the info shown Steer, the queue and the bell keep only their emoji, as ℹ️ and ⌨️ do, and the info text takes two rows at most on ${surface}`, async ($, on) => {
+  test(`with the info shown Steer, the queue and the bell keep only their emoji, as ℹ️ and ⌨️ do, and the info text takes one row for the state and one for its cost on ${surface}`, async ($, on) => {
     on('state.get', () => ({ value: { value: viewOf({ flag: 'hold', holdPhase: 'held', showInfo: true, notes: 2, costText: 'cost' }), version: 1 } }))
     const ui = await $.ui.mount({ ...BAND, surface })
 
     expect([(await ui.find({ key: 'addnote' }))?.text, (await ui.find({ key: 'pending' }))?.text, (await ui.find({ key: 'ring' }))?.text]).toEqual(['📨', '📬', '🔔'])
-    expect((await ui.find({ type: 'Text', text: /Finishes this step/ }))?.props.maxLines).toBe(2)
+    expect((await ui.find({ type: 'Text', text: /Finishes this step/ }))?.props.wrap).toBe('truncate-end')
     await ui.unmount()
   })
 

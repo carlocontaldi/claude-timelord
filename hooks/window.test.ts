@@ -15,20 +15,20 @@ test('every note keeps a minimum share when the room runs out', async () => {
   expect(noteShares([50, 50, 50], 6)).toEqual([8, 8, 8])
 })
 
-test('every state description, cost included, fits two rows of about 75 characters', async () => {
-  const lengths = FLAGS.map(flag => flag.does.length + costText(flag.id, 45_000).length + 1)
-  const stoppedNow = FLAGS.find(flag => flag.id === 'stop')!.does.length + costText('stop', 45_000, false, true).length + 1
-  expect(Math.max(...lengths, stoppedNow)).toBeLessThanOrEqual(150)
+test('every state description keeps its bold line and its italic line to about 80 characters each', async () => {
+  const stoppedNow = costText('stop', 45_000, false, true)
+  const rows = [...FLAGS.map(flag => flag.does), ...FLAGS.map(flag => costText(flag.id, 45_000)), stoppedNow]
+  expect(Math.max(...rows.map(row => row.length))).toBeLessThanOrEqual(80)
 })
 
 test('a Stop that let the step land costs nothing extra; one made at once costs a request', async () => {
-  expect(costText('stop', 45_000)).toBe('Nothing is cut. After the cache window: ≈45k tokens written again (est.).')
+  expect(costText('stop', 45_000)).toBe('Nothing is cut. After the cache window: ≈45k tokens written again.')
   expect(costText('stop', 45_000, false, true)).toContain('+1 request')
 })
 
 test('Stop at once says the context is written to the cache again once the cache window has passed', async () => {
   expect(costText('stop', 45_000, false, true)).toContain('read from the cache')
-  expect(costText('stop', 45_000, true, true)).toBe('Resume: +1 request, ≈45k tokens written to the cache again (est.).')
+  expect(costText('stop', 45_000, true, true)).toBe('Resume: +1 request, ≈45k tokens written to the cache again.')
 })
 
 

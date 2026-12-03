@@ -35,20 +35,20 @@ export function freezeWindowS(clock: Clock, isStreaming: boolean, streamSafeS: n
   return Math.floor(Math.min(...limits) - FREEZE_MARGIN_S)
 }
 
-/** What resuming costs and risks for the flag in force; the token figures are estimates. */
+/** What resuming costs and risks for the flag in force; token figures are rough, hence ≈. */
 export function costText(flag: FlagId, contextTokens: number, isCacheGone = false, isStoppedNow = false): string {
   const context = contextTokens > 0 ? `≈${Math.round(contextTokens / 1000)}k tokens` : 'the whole context'
   switch (flag) {
     case 'play':
       return ''
     case 'hold':
-      return `Nothing is lost. After the cache window: ${context} written again (est.).`
+      return `Nothing is lost. After the cache window: ${context} written again.`
     case 'stop':
-      if (!isStoppedNow) return `Nothing is cut. After the cache window: ${context} written again (est.).`
-      if (isCacheGone) return `Resume: +1 request, ${context} written to the cache again (est.).`
-      return `Resume: +1 request, ${context} read from the cache (est.; +8% on a test reply).`
+      if (!isStoppedNow) return `Nothing is cut. After the cache window: ${context} written again.`
+      if (isCacheGone) return `Resume: +1 request, ${context} written to the cache again.`
+      return `Resume: +1 request, ${context} read from the cache, +8% on a test reply.`
     case 'pause':
-      return `Free until the tool times out (Bash: 2 min); then it moves to the background (+1 turn, est.).`
+      return `Free until the tool times out (Bash: 2 minutes), then ~1 more turn.`
     case 'freeze':
       return 'Thaw early: timelordctl thaw <id> or kill -CONT <pid>. Free if it thaws in time.'
   }
