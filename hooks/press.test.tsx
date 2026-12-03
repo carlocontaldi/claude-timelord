@@ -1523,7 +1523,7 @@ test('a note typed in the band is queued for the resume', async ($, on) => {
   await ui.input({ key: 'note', text: 'check the logs first' })
 
   expect(engine.files.get(`${DIR}/notes/sess-1234.txt`)).toBe('check the logs first\n')
-  expect((await ui.find({ key: 'pending' }))?.text?.replaceAll('\u00a0', '').trim()).toBe('1 queued')
+  expect((await ui.find({ key: 'pending' }))?.text).toBe('📬')
   expect(await ui.find({ key: 'note' })).toBeDefined() // the field stays for the next note
   await ui.unmount()
 })
@@ -1589,17 +1589,17 @@ test('queued notes can be listed and discarded one by one', async ($, on) => {
   for (const text of ['one', 'two']) {
     await ui.input({ key: 'note', text })
   }
-  expect((await ui.find({ key: 'pending' }))?.text?.replaceAll('\u00a0', '').trim()).toBe('2 queued')
+  expect((await ui.find({ key: 'pending' }))?.text).toBe('📬')
 
   await ui.press({ key: 'pending' })
   expect((await ui.find({ type: 'Text', text: /^two$/ }))?.text).toBe('two')
   await ui.press({ key: 'discard-0' })
   expect(engine.files.get(notesFile)).toBe('two\n')
-  expect((await ui.find({ key: 'pending' }))?.text?.replaceAll('\u00a0', '').trim()).toBe('1 queued')
+  expect((await ui.find({ key: 'pending' }))?.text).toBe('📬')
 
   await ui.press({ key: 'discard-0' })
   expect(engine.files.has(notesFile)).toBe(false)
-  expect(await ui.find({ key: 'pending' })).toBeUndefined()
+  expect((await ui.find({ key: 'pending' }))?.text).toBe('📫')
   expect(await ui.find({ key: 'discard-0' })).toBeUndefined()
   await ui.unmount()
 })
@@ -1792,7 +1792,7 @@ test('a note queued in Hold goes to the main conversation when Play leaves no ho
 
   expect(engine.appended).toEqual(['Note from the user, added while this session was paused:\nuse staging'])
   expect(engine.files.has(`${DIR}/notes/sess-1234.txt`)).toBe(false)
-  expect(await ui.find({ key: 'pending' })).toBeUndefined()
+  expect((await ui.find({ key: 'pending' }))?.text).toBe('📫')
   await ui.unmount()
 })
 
@@ -1895,7 +1895,7 @@ test('notes still queued when Play is pressed with Claude idle go out as a new p
   await ui.press({ key: 'play' })
 
   expect(engine.submitted).toEqual(['Note from the user, added while this session was paused:\nuse staging'])
-  expect(await ui.find({ key: 'pending' })).toBeUndefined()
+  expect((await ui.find({ key: 'pending' }))?.text).toBe('📫')
   await ui.unmount()
 })
 
@@ -1910,7 +1910,7 @@ test('a note added in Stop with Claude idle waits and goes out with Go on. at Pl
 
   await ui.input({ key: 'note', text: 'use staging' })
   expect(engine.submitted).toEqual([])
-  expect((await ui.find({ key: 'pending' }))?.text?.replaceAll('\u00a0', '').trim()).toBe('1 queued')
+  expect((await ui.find({ key: 'pending' }))?.text).toBe('📬')
 
   await ui.press({ key: 'play' })
   expect(engine.submitted).toEqual(['Note from the user, added while this session was paused:\nuse staging\n\nGo on.'])

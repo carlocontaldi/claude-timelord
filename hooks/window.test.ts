@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import { FLAGS } from './flags'
-import { costText, emOf, noteRowsFor, noteShares, padToEm } from './window'
+import { costText, noteRowsFor, noteShares } from './window'
 
 test('a short note hands its spare room to the longer ones', async () => {
   expect(noteShares([10, 80, 80], 100)).toEqual([10, 45, 45])
@@ -31,12 +31,6 @@ test('Stop at once says the context is written to the cache again once the cache
   expect(costText('stop', 45_000, true, true)).toBe('Resume: +1 request, ≈45k tokens written to the cache again (est.).')
 })
 
-test('padded labels land within half a space of the common width', async () => {
-  const target = emOf('88 pending')
-  for (const label of ['📨 Steer', '1 pending', '10 pending']) {
-    expect(Math.abs(emOf(padToEm(label, target)) - target)).toBeLessThanOrEqual(0.14)
-  }
-})
 
 test('the note field needs a row for each wrapped line', async () => {
   expect(noteRowsFor('short', 100)).toBe(1)
