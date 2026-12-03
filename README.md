@@ -88,9 +88,10 @@ in the middle of a turn.
 
 ### The band
 
-The buttons sit at the bottom of the band: `ℹ️` and `⌨️` at the left end, the slider, and the bell `🔔` and the steer
-button `📨` at the right end. Text goes at the top, the free-window countdown directly above the buttons, and the Steer
-box opens below them.
+The buttons sit on one row at the bottom of the band: `ℹ️` and `⌨️` at the left end, the slider, and the steer button
+`📨`, the queue `📫` and the bell `🔔` at the right end. The slider is as far from each end group as from the other, so it
+sits a little left of the middle. Text goes at the top and the free-window countdown directly above the buttons; the
+Steer box opens below them, and the queued notes below the box.
 
 - **Looks.** The chosen state is filled and the others are outlines. `ℹ️`, `⌨️` and Steer are filled while on and
   outlines while off (the bell: see [Ring](#ring)); `◀` and `▶` are outlines, filled for about a second after a press.
@@ -127,8 +128,8 @@ held until the turn ends.
 - **Subagents.** A note never goes to a subagent: if a subagent is the one that resumes, it passes the note to the main
   conversation.
 
-Queued notes show as `N queued`, between the bell and Steer (above them, beside the countdown, while `ℹ️` is on);
-press it to list them above the countdown, and `✕` discards one. A note the engine refuses is shown in a warning and a
+The queue button shows `📫` while no note is queued and `📬` once one is; press it to list the queued notes below the
+Steer box, and `✕` discards one. A note the engine refuses is shown in a warning and a
 dim row with its text, and is kept in the queue. The engine answers when the note should enter the turn, so a refusal
 shows a moment after the note was sent. In Play no note stays queued: pressing Play with no step waiting on the queue
 sends the queued notes at once, to the running turn or, when Claude is idle, as a new prompt, and a note that
