@@ -20,6 +20,11 @@ const BAND = {
 
 const NOW = 1_800_000_000_000
 const plain = (text?: string) => text?.replaceAll('\u00a0', '').trim()
+type Node = { props: Record<string, unknown>; children: Node[] }
+const keysIn = (node: unknown): string[] =>
+  typeof node !== 'object' || node === null ? [] : [String((node as Node).props?.key), ...((node as Node).children ?? []).flatMap(keysIn)]
+// The row of buttons, wherever the band puts it.
+const headerOf = (root: Node): Node => root.children.find(child => keysIn(child).includes('harder'))!
 
 function viewOf(overrides: Partial<View>): View {
   return {
@@ -94,7 +99,7 @@ for (const surface of ['terminal', 'vscode'] as const) {
     // The surface draws Progress and Input from its own primitives, so they are found by text and key.
     expect((await ui.find({ type: 'Text', text: /^2:05 left$/ }))?.text).toBe('2:05 left')
     expect(await ui.find({ key: 'note' })).toBeDefined()
-    expect((await ui.find({ key: 'pending' }))?.text).toBe('2 queued')
+    expect((await ui.find({ key: 'pending' }))?.text?.replaceAll('\u00a0', '').trim()).toBe('2 queued')
     expect(await ui.find({ key: 'addnote' })).toBeDefined()
     await ui.unmount()
   })
@@ -149,10 +154,9 @@ for (const surface of ['terminal', 'vscode'] as const) {
   test(`compact mode centers the slider in the band and info mode spreads the groups to its edges on ${surface}`, async ($, on) => {
     let shown = viewOf({})
     on('state.get', () => ({ value: { value: shown, version: 1 } }))
-    type Node = { props: Record<string, unknown>; children: Node[] }
     const headerIn = async (): Promise<Node> => {
       const ui = await $.ui.mount({ ...BAND, surface })
-      const header = ((await ui.drawn()) as Node).children[0]!
+      const header = headerOf((await ui.drawn()) as Node)
       await ui.unmount()
       return header
     }
@@ -176,11 +180,8 @@ for (const surface of ['terminal', 'vscode'] as const) {
   test(`compact mode puts the queued button between the bell and Steer, as far apart as ℹ️ and ⌨️ are, on ${surface}`, async ($, on) => {
     on('state.get', () => ({ value: { value: viewOf({ flag: 'hold', holdPhase: 'held', notes: 2 }), version: 1 } }))
     const ui = await $.ui.mount({ ...BAND, surface })
-    type Node = { props: Record<string, unknown>; children: Node[] }
-    const header = ((await ui.drawn()) as Node).children[0]!
+    const header = headerOf((await ui.drawn()) as Node)
     const [left, , right] = header.children
-    const keysIn = (node: unknown): string[] =>
-      typeof node !== 'object' || node === null ? [] : [String((node as Node).props?.key), ...((node as Node).children ?? []).flatMap(keysIn)]
     const infoRow = left!.children[0]!.children[0]!
 
     expect(keysIn(right!).filter(key => key === 'pending' || key === 'ring' || key === 'addnote')).toEqual(['ring', 'pending', 'addnote'])
@@ -193,10 +194,7 @@ for (const surface of ['terminal', 'vscode'] as const) {
     on('state.get', () => ({ value: { value: viewOf({ flag: 'hold', holdPhase: 'held', notes: 2, showInfo: true }), version: 1 }}))
     const ui = await $.ui.mount({ ...BAND, surface })
 
-    const root = (await ui.drawn()) as { children: { props: Record<string, unknown>; children: unknown[] }[] }
-    const header = root.children[0]!
-    const keysIn = (node: unknown): string[] =>
-      typeof node !== 'object' || node === null ? [] : [String((node as { props?: { key?: string } }).props?.key), ...((node as { children?: unknown[] }).children ?? []).flatMap(keysIn)]
+    const header = headerOf((await ui.drawn()) as Node)
     expect(header.props.flexWrap).toBe('wrap')
     expect(keysIn(header)).toContain('harder')
     expect(keysIn(header)).not.toContain('pending')
@@ -204,12 +202,42 @@ for (const surface of ['terminal', 'vscode'] as const) {
     await ui.unmount()
   })
 
+  test(`the text is at the top, the countdown and the queued button just above the buttons, the note field below them on ${surface}`, async ($, on) => {
+    const held = viewOf({
+      flag: 'hold', holdPhase: 'held', showInfo: true, windowEndsAtMs: NOW + 125_000, windowTotalMs: 3_600_000,
+      windowLabel: 'prompt cache', notes: 2, isNoteOpen: true,
+    }) // fmt: skip
+    on('state.get', () => ({ value: { value: held, version: 1 } }))
+    const ui = await $.ui.mount({ ...BAND, surface })
+    const root = (await ui.drawn()) as Node
+    const rowOf = (key: string) => root.children.findIndex(child => keysIn(child).includes(key))
+    const textRow = root.children.findIndex(child => JSON.stringify(child).includes('Finishes this step'))
+    const countdownRow = root.children.findIndex(child => JSON.stringify(child).includes('2:05 left'))
+
+    expect(textRow).toBe(0)
+    expect(countdownRow).toBe(rowOf('pending'))
+    expect(rowOf('harder')).toBe(countdownRow + 1)
+    expect(rowOf('note')).toBe(root.children.length - 1)
+    await ui.unmount()
+  })
+
+  test(`the queued button is a no-break space wider each side than its text, in both modes, on ${surface}`, async ($, on) => {
+    let shown = viewOf({ flag: 'hold', holdPhase: 'held', notes: 2 })
+    on('state.get', () => ({ value: { value: shown, version: 1 } }))
+    for (const isInfo of [false, true]) {
+      shown = { ...shown, showInfo: isInfo }
+      const ui = await $.ui.mount({ ...BAND, surface })
+      expect((await ui.find({ key: 'pending' }))?.text).toBe('\u00a02 queued\u00a0')
+      await ui.unmount()
+    }
+  })
+
   test(`an open queued list offers a discard button for each note on ${surface}`, async ($, on) => {
     let shown = viewOf({ flag: 'hold', holdPhase: 'held', notes: 2, noteLines: ['check the logs', 'use staging'] })
     on('state.get', () => ({ value: { value: shown, version: 1 } }))
 
     const closed = await $.ui.mount({ ...BAND, surface })
-    expect((await closed.find({ key: 'pending' }))?.text).toBe('2 queued')
+    expect((await closed.find({ key: 'pending' }))?.text?.replaceAll('\u00a0', '').trim()).toBe('2 queued')
     expect(await closed.find({ key: 'discard-0' })).toBeUndefined()
     expect((await closed.find({ key: 'pending' }))?.props.dimColor).toBe(false) // filled until pressed
     await closed.unmount()

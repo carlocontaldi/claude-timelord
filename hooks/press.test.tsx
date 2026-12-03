@@ -461,6 +461,203 @@ test('a note that no request has carried yet asks nothing until a turn that carr
   expect(asked).toHaveLength(1)
 })
 
+test('an automatic Last call note that entered after the last request is sent again as a prompt', async ($, on) => {
+  const engine = fakeEngine(on)
+  fakeSteps(on)
+  const asked = lastCallWorld(on, 'Leave it', 'done')
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await $.session.measure(fiveHourAt(99))
+  await lastCallEntered(engine)
+
+  await $.turn.complete({ turnId: 'turn-1', reason: 'answer', answer: 'done', durationMs: 5, isAborted: false })
+  await until(() => engine.submitted.length > 0)
+
+  expect(engine.submitted).toHaveLength(1)
+  expect(engine.submitted[0]?.startsWith(LAST_CALL_START)).toBe(true)
+  expect(asked).toEqual([])
+})
+
+test('a Last call note Claude Code holds back ends the turn at the next step, and the note starts the next turn', async ($, on) => {
+  const engine = fakeEngine(on)
+  fakeSteps(on)
+  const asked = lastCallWorld(on, 'Leave it', 'Saved.')
+  engine.stall.on = true // as the VS Code panel does: the plugin's prompt waits for the turn to end
+  await $.session.start({ cwd: '/w', surface: null, isInteractive: true } as never)
+  const panel = await $.ui.mount({ ...BAND, surface: 'vscode' })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await $.session.measure(fiveHourAt(99))
+  await until(() => engine.stall.release !== undefined)
+
+  await step($)
+  expect(engine.aborted).toEqual(['turn-1'])
+  await $.turn.complete({ turnId: 'turn-1', reason: 'aborted', answer: '', durationMs: 5, isAborted: true })
+  engine.stall.release?.()
+  await until(() => engine.files.has(LAST_CALL))
+  await $.turn.start({ turnId: 'turn-2', text: engine.appended[0] ?? '' })
+  await step($)
+  await $.turn.complete({ turnId: 'turn-2', reason: 'answer', answer: 'Saved.', durationMs: 5, isAborted: false })
+  await until(() => lastCall(engine).choice !== 'ask')
+
+  expect(engine.toasts).toContain('Last call: Claude Code holds the note until the turn ends, so Timelord ended the turn at this step.')
+  expect(engine.aborted).toEqual(['turn-1'])
+  expect(asked).toHaveLength(1)
+  await panel.unmount()
+})
+
+test('a Ring whose note Claude Code holds back is not cancelled by the turn Timelord ends for it', async ($, on) => {
+  const engine = fakeEngine(on)
+  fakeSteps(on)
+  const asked = lastCallWorld(on, 'Leave it', 'Saved.')
+  withUsage(on, windowAt('five_hour', 62, LATER))
+  engine.stall.on = true
+  await $.session.start({ cwd: '/w', surface: null, isInteractive: true } as never)
+  const panel = await $.ui.mount({ ...BAND, surface: 'vscode' })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await ring($)
+  await until(() => engine.stall.release !== undefined)
+
+  await step($)
+  await $.turn.complete({ turnId: 'turn-1', reason: 'aborted', answer: '', durationMs: 5, isAborted: true })
+  engine.stall.release?.()
+  await until(() => engine.files.has(LAST_CALL))
+  await $.turn.start({ turnId: 'turn-2', text: engine.appended[0] ?? '' })
+  await step($)
+  await $.turn.complete({ turnId: 'turn-2', reason: 'answer', answer: 'Saved.', durationMs: 5, isAborted: false })
+  await until(() => lastCall(engine).choice !== 'ask')
+
+  expect(engine.aborted).toEqual(['turn-1'])
+  expect(asked).toHaveLength(1)
+  await panel.unmount()
+})
+
+test('a session whose requests are large gets Last call early, when its last point would hold fewer than six', async ($, on) => {
+  const engine = fakeEngine(on)
+  fakeSteps(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await $.session.measure(fiveHourAt(95))
+  await steps($, 5)
+  await $.session.measure(fiveHourAt(96))
+  await steps($, 5)
+  await $.session.measure(fiveHourAt(97))
+  await steps($, 5)
+  await settleNotes()
+  const before = [...engine.appended]
+
+  await $.session.measure(fiveHourAt(98))
+  await lastCallEntered(engine)
+
+  expect(before).toEqual([])
+  expect(engine.appended[0]?.startsWith(LAST_CALL_START)).toBe(true)
+  expect(engine.toasts).toContain('Last call: 5-hour limit at 98% (early, so the save fits). Claude is being told to save its work.')
+})
+
+test('a session whose requests are small still gets Last call at 99%', async ($, on) => {
+  const engine = fakeEngine(on)
+  fakeSteps(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await $.session.measure(fiveHourAt(96))
+  await steps($, 30)
+  await $.session.measure(fiveHourAt(97))
+  await steps($, 30)
+  await $.session.measure(fiveHourAt(98))
+  await settleNotes()
+  expect(engine.appended).toEqual([])
+
+  await $.session.measure(fiveHourAt(99))
+  await lastCallEntered(engine)
+  expect(engine.appended[0]?.startsWith(LAST_CALL_START)).toBe(true)
+})
+
+test('points another session moves far from the limit do not bring Last call early', async ($, on) => {
+  const engine = fakeEngine(on)
+  fakeSteps(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await $.session.measure(fiveHourAt(50))
+  await $.session.measure(fiveHourAt(51))
+  await $.session.measure(fiveHourAt(52))
+  await settleNotes()
+
+  expect(engine.appended).toEqual([])
+})
+
+test('a live Steer note Claude Code holds back ends the turn at the next step, and the note starts the next turn', async ($, on) => {
+  const engine = fakeEngine(on)
+  fakeSteps(on)
+  engine.stall.on = true
+  await $.session.start({ cwd: '/w', surface: null, isInteractive: true } as never)
+  const panel = await $.ui.mount({ ...BAND, surface: 'vscode' })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await $.command.run({ command: 'timelord', args: 'steer use staging' })
+  await until(() => engine.stall.release !== undefined)
+
+  await step($)
+  await $.turn.complete({ turnId: 'turn-1', reason: 'aborted', answer: '', durationMs: 5, isAborted: true })
+  engine.stall.release?.()
+  await settleNotes()
+
+  expect(engine.aborted).toEqual(['turn-1'])
+  expect(engine.toasts).toContain('Steer: Claude Code holds the note until the turn ends, so Timelord ended the turn at this step; the note starts the next one.')
+  expect(engine.appended).toHaveLength(1)
+  expect(engine.submitted).toEqual([]) // no "Go on.": the note is the next turn's prompt
+  await panel.unmount()
+})
+
+test('in the terminal a held note is left to the engine: no turn is ended for it', async ($, on) => {
+  const engine = fakeEngine(on)
+  fakeSteps(on)
+  engine.stall.on = true
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  const band = await $.ui.mount(BAND)
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await $.command.run({ command: 'timelord', args: 'steer use staging' })
+  await until(() => engine.stall.release !== undefined)
+
+  await step($)
+  engine.stall.release?.() // the kit waits for the held prompt before the test ends
+  await settleNotes()
+
+  expect(engine.aborted).toEqual([])
+  await band.unmount()
+})
+
+test('the turn a handed-over note starts is not ended again at its first step', async ($, on) => {
+  const engine = fakeEngine(on)
+  fakeSteps(on)
+  engine.stall.on = true
+  await $.session.start({ cwd: '/w', surface: null, isInteractive: true } as never)
+  const panel = await $.ui.mount({ ...BAND, surface: 'vscode' })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await $.command.run({ command: 'timelord', args: 'steer use staging' })
+  await until(() => engine.stall.release !== undefined)
+  await step($)
+  await $.turn.complete({ turnId: 'turn-1', reason: 'aborted', answer: '', durationMs: 5, isAborted: true })
+
+  await $.turn.start({ turnId: 'turn-2', text: 'use staging' }) // the engine has not yet said the note entered
+  await step($)
+  engine.stall.release?.()
+  await settleNotes()
+
+  expect(engine.aborted).toEqual(['turn-1'])
+  await panel.unmount()
+})
+
+test('points that move with no request of this session in between do not bring Last call early', async ($, on) => {
+  const engine = fakeEngine(on)
+  fakeSteps(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await $.session.measure(fiveHourAt(96))
+  await $.session.measure(fiveHourAt(97))
+  await $.session.measure(fiveHourAt(98))
+  await settleNotes()
+
+  expect(engine.appended).toEqual([])
+})
+
 test('a Stop that cancels the request after Last call asks nothing until a request has carried the note', async ($, on) => {
   const engine = fakeEngine(on)
   fakeSteps(on)
@@ -487,9 +684,10 @@ test('a Stop that cancels the request after Last call asks nothing until a reque
   await ui.unmount()
 })
 
-function lastCallWorld(on: Parameters<TestBody>[1], answer: string | undefined, finalText: string) {
+// `rows`, when given, are the turn's last rows; the newest of them is what the mod reads as the final reply.
+function lastCallWorld(on: Parameters<TestBody>[1], answer: string | undefined, finalText: string, rows = [{ role: 'assistant', text: finalText }]) {
   const asked: { question: string; options: string[] }[] = []
-  on('session.messages', () => ({ value: [{ role: 'assistant', text: finalText, toolUses: [] }] }))
+  on('session.messages', (_, e) => ({ value: rows.slice(-((e as { last?: number }).last ?? rows.length)).map(row => ({ ...row, toolUses: [] })) }))
   on('tool.call', { tool: 'AskUserQuestion' }, (_, e) => {
     const [question] = e.questions
     asked.push({ question: question?.question ?? '', options: question?.options.map(option => option.label) ?? [] })
@@ -531,7 +729,7 @@ test('a dismissed question leaves it, and a reset within the cache window marks 
   await $.turn.complete({ turnId: 'turn-1', reason: 'answer', answer: 'done', durationMs: 5, isAborted: false })
   await until(() => lastCall(engine).choice !== 'ask')
 
-  expect(asked[0]?.question.startsWith('Claude has stopped. Your 5-hour limit resets at ')).toBe(true)
+  expect(asked[0]?.question).toMatch(/^Claude has stopped\. Your 5-hour limit resets (at|tomorrow at) /) // ten minutes ahead can be tomorrow
   expect(asked[0]?.options[0]).toBe('Resume here (cache still warm: cheapest)')
   expect(lastCall(engine)).toMatchObject({ choice: 'leave', isCacheWarm: true })
   expect(lastCall(engine).progressPath).toBeUndefined()
@@ -633,20 +831,215 @@ test('/timelord ring with no usage reading only saves: no marker, no question', 
   expect(asked).toEqual([])
 })
 
-test('a second Ring while one is under way says Claude is still saving, and sends nothing more', async ($, on) => {
+test('a second Ring while Claude saves ends the turn at its next step and asks, with no "Go on." after it', async ($, on) => {
   const engine = fakeEngine(on)
-  withUsage(on, windowAt('five_hour', 62))
+  fakeSteps(on)
+  const asked = lastCallWorld(on, 'Leave it', 'Saved.')
+  withUsage(on, windowAt('five_hour', 62, LATER))
   await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
   await $.turn.start({ turnId: 'turn-1', text: 'go' })
-
   await ring($)
+  await lastCallEntered(engine)
 
-  expect(await ring($)).toBe('Claude is saving its work. The question comes once it has stopped.')
-  await entered(engine)
+  expect(await ring($)).toBe('Ring: Claude stops at its next step, and the question follows.')
+  await step($) // cancelled unsent
+  await $.turn.complete({ turnId: 'turn-1', reason: 'aborted', answer: '', durationMs: 5, isAborted: true })
+  await until(() => lastCall(engine).choice !== 'ask')
+
+  expect(engine.aborted).toEqual(['turn-1'])
   expect(engine.appended).toHaveLength(1)
+  expect(asked).toHaveLength(1)
+  expect(engine.submitted).toEqual([])
 })
 
 const LATER = '2027-01-15T13:00:00.000Z' // after the fake clock, so a Ring's reset has not passed
+
+async function steps($: Parameters<TestBody>[0], count: number) {
+  for (let done = 0; done < count; done++) await step($)
+}
+
+test('the bell pressed twice while Claude saves ends the turn at its next step; one press says what a second does', async ($, on) => {
+  const engine = fakeEngine(on)
+  fakeSteps(on)
+  const asked = lastCallWorld(on, 'Leave it', 'Saved.')
+  withUsage(on, windowAt('five_hour', 62, LATER))
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount(BAND)
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await ring($)
+  await lastCallEntered(engine)
+
+  await ui.press({ key: 'ring' })
+  await step($)
+  expect(engine.aborted).toEqual([])
+  expect(engine.toasts).toContain('Claude is saving its work. Ring again to stop it at its next step and be asked now.')
+  await ui.press({ key: 'ring' })
+  await step($)
+  await $.turn.complete({ turnId: 'turn-1', reason: 'aborted', answer: '', durationMs: 5, isAborted: true })
+  await until(() => lastCall(engine).choice !== 'ask')
+
+  expect(engine.aborted).toEqual(['turn-1'])
+  expect(asked).toHaveLength(1)
+  await ui.unmount()
+})
+
+test('Claude that keeps working after the note gets eight requests; the ninth is cancelled and the question follows', async ($, on) => {
+  const engine = fakeEngine(on)
+  fakeSteps(on)
+  const asked = lastCallWorld(on, 'Leave it', 'Still working.')
+  withUsage(on, windowAt('five_hour', 62, LATER))
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await ring($)
+  await lastCallEntered(engine)
+
+  await steps($, 8)
+  expect(engine.aborted).toEqual([])
+  await step($)
+  await $.turn.complete({ turnId: 'turn-1', reason: 'aborted', answer: '', durationMs: 5, isAborted: true })
+  await until(() => lastCall(engine).choice !== 'ask')
+
+  expect(engine.aborted).toEqual(['turn-1'])
+  expect(engine.toasts).toContain('Last call: Claude did not stop within 8 requests or 5 minutes of the note, so Timelord ended the turn.')
+  expect(asked).toHaveLength(1)
+  expect(engine.submitted).toEqual([]) // on Play, with no "Go on."
+  expect(ringOf(engine)).not.toBe('pending')
+})
+
+test('the turn is also ended once five minutes have passed since a request first carried the note', async ($, on) => {
+  const engine = fakeEngine(on)
+  fakeSteps(on)
+  lastCallWorld(on, 'Leave it', 'Still working.')
+  withUsage(on, windowAt('five_hour', 62, LATER))
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await ring($)
+  await lastCallEntered(engine)
+
+  await step($)
+  engine.clock.nowMs += 5 * 60_000
+  await step($)
+  expect(engine.aborted).toEqual([])
+  engine.clock.nowMs += 1
+  await step($)
+
+  expect(engine.aborted).toEqual(['turn-1'])
+})
+
+test('time spent outside Play does not count against the five minutes Claude has to save', async ($, on) => {
+  const engine = fakeEngine(on)
+  fakeSteps(on)
+  lastCallWorld(on, 'Leave it', 'Still working.')
+  withUsage(on, windowAt('five_hour', 62, LATER))
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await ring($)
+  await lastCallEntered(engine)
+  await step($)
+
+  await $.command.run({ command: 'timelord', args: 'hold' })
+  engine.clock.nowMs += 10 * 60_000
+  await $.command.run({ command: 'timelord', args: 'play' })
+  await step($)
+
+  expect(engine.aborted).toEqual([])
+})
+
+test('a turn that ends before any request carried the Ring note sends it again as a prompt, and that turn asks', async ($, on) => {
+  const engine = fakeEngine(on)
+  fakeSteps(on)
+  const asked = lastCallWorld(on, 'Leave it', 'Done.')
+  withUsage(on, windowAt('five_hour', 62, LATER))
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await ring($)
+  await lastCallEntered(engine)
+
+  await $.turn.complete({ turnId: 'turn-1', reason: 'answer', answer: 'done', durationMs: 5, isAborted: false })
+  await until(() => engine.submitted.length > 0)
+  expect(asked).toEqual([])
+  await $.turn.start({ turnId: 'turn-2', text: engine.submitted[0] ?? '' })
+  await step($)
+  await $.turn.complete({ turnId: 'turn-2', reason: 'answer', answer: 'saved', durationMs: 5, isAborted: false })
+  await until(() => lastCall(engine).choice !== 'ask')
+
+  expect(engine.submitted).toHaveLength(1)
+  expect(engine.submitted[0]?.startsWith(RING_START)).toBe(true)
+  expect(asked).toHaveLength(1)
+})
+
+test('a note Claude answered before the mod marked it sent asks at once, and is not sent again', async ($, on) => {
+  const engine = fakeEngine(on)
+  fakeSteps(on)
+  const rows = [{ role: 'assistant', text: 'Saved.' }]
+  const asked = lastCallWorld(on, 'Leave it', 'Saved.', rows)
+  withUsage(on, windowAt('five_hour', 62, LATER))
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await ring($)
+  await lastCallEntered(engine)
+  rows.unshift({ role: 'user', text: `The user sent a new message while you were working: ${engine.appended[0]}` })
+
+  await $.turn.complete({ turnId: 'turn-1', reason: 'answer', answer: 'Saved.', durationMs: 5, isAborted: false })
+  await until(() => lastCall(engine).choice !== 'ask')
+
+  expect(asked).toHaveLength(1)
+  expect(engine.submitted).toEqual([])
+})
+
+test('Esc before Claude read the Ring note cancels the Ring: no marker, nothing sent again', async ($, on) => {
+  const engine = fakeEngine(on)
+  fakeSteps(on)
+  const asked = lastCallWorld(on, 'Leave it', '')
+  withUsage(on, windowAt('five_hour', 62, LATER))
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await ring($)
+  await lastCallEntered(engine)
+
+  await $.turn.complete({ turnId: 'turn-1', reason: 'aborted', answer: '', durationMs: 5, isAborted: true })
+  await until(() => ringOf(engine) === 'idle')
+
+  expect(engine.files.has(LAST_CALL)).toBe(false)
+  expect(engine.toasts).toContain('Ring cancelled: the turn was stopped before Claude read the note.')
+  expect(engine.submitted).toEqual([])
+  expect(asked).toEqual([])
+})
+
+test('a Ring whose note the engine still holds after the turn is dropped a minute later', async ($, on) => {
+  const engine = fakeEngine(on)
+  fakeSteps(on)
+  withUsage(on, windowAt('five_hour', 62, LATER))
+  engine.stall.on = true
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await ring($)
+  await until(() => engine.stall.release !== undefined)
+  await $.turn.complete({ turnId: 'turn-1', reason: 'answer', answer: 'done', durationMs: 5, isAborted: false })
+  await new Promise(resolve => setTimeout(resolve, 1200)) // a tick writes the state
+  expect(ringOf(engine)).toBe('pending')
+
+  engine.clock.nowMs += 60_000
+  await until(() => ringOf(engine) === 'idle')
+
+  expect(engine.toasts).toContain('Ring dropped: the note never reached Claude.')
+  expect(engine.files.has(LAST_CALL)).toBe(false)
+})
+
+test('a Ring stuck with no turn ends at once when rung again', async ($, on) => {
+  const engine = fakeEngine(on)
+  fakeSteps(on)
+  withUsage(on, windowAt('five_hour', 62, LATER))
+  engine.stall.on = true
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await ring($)
+  await until(() => engine.stall.release !== undefined)
+  await $.turn.complete({ turnId: 'turn-1', reason: 'answer', answer: 'done', durationMs: 5, isAborted: false })
+
+  expect(await ring($)).toBe('Ring dropped: the note never reached Claude.')
+  await until(() => ringOf(engine) === 'idle')
+})
 const entered = (engine: Engine, count = 1) => until(() => engine.appended.length >= count) // a note enters the turn at the next tick
 const ringOf = (engine: Engine) => JSON.parse(engine.files.get(STATE) ?? '{}').ring
 const settle = (engine: Engine) => (engine.clock.nowMs += 2000) // Play counts as settled after 2 s
@@ -1130,7 +1523,7 @@ test('a note typed in the band is queued for the resume', async ($, on) => {
   await ui.input({ key: 'note', text: 'check the logs first' })
 
   expect(engine.files.get(`${DIR}/notes/sess-1234.txt`)).toBe('check the logs first\n')
-  expect((await ui.find({ key: 'pending' }))?.text).toBe('1 queued')
+  expect((await ui.find({ key: 'pending' }))?.text?.replaceAll('\u00a0', '').trim()).toBe('1 queued')
   expect(await ui.find({ key: 'note' })).toBeDefined() // the field stays for the next note
   await ui.unmount()
 })
@@ -1196,13 +1589,13 @@ test('queued notes can be listed and discarded one by one', async ($, on) => {
   for (const text of ['one', 'two']) {
     await ui.input({ key: 'note', text })
   }
-  expect((await ui.find({ key: 'pending' }))?.text).toBe('2 queued')
+  expect((await ui.find({ key: 'pending' }))?.text?.replaceAll('\u00a0', '').trim()).toBe('2 queued')
 
   await ui.press({ key: 'pending' })
   expect((await ui.find({ type: 'Text', text: /^two$/ }))?.text).toBe('two')
   await ui.press({ key: 'discard-0' })
   expect(engine.files.get(notesFile)).toBe('two\n')
-  expect((await ui.find({ key: 'pending' }))?.text).toBe('1 queued')
+  expect((await ui.find({ key: 'pending' }))?.text?.replaceAll('\u00a0', '').trim()).toBe('1 queued')
 
   await ui.press({ key: 'discard-0' })
   expect(engine.files.has(notesFile)).toBe(false)
@@ -1517,7 +1910,7 @@ test('a note added in Stop with Claude idle waits and goes out with Go on. at Pl
 
   await ui.input({ key: 'note', text: 'use staging' })
   expect(engine.submitted).toEqual([])
-  expect((await ui.find({ key: 'pending' }))?.text).toBe('1 queued')
+  expect((await ui.find({ key: 'pending' }))?.text?.replaceAll('\u00a0', '').trim()).toBe('1 queued')
 
   await ui.press({ key: 'play' })
   expect(engine.submitted).toEqual(['Note from the user, added while this session was paused:\nuse staging\n\nGo on.'])
