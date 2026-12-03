@@ -124,9 +124,9 @@ for (const surface of ['terminal', 'vscode'] as const) {
     const row = await $.ui.mount({ ...BAND, surface })
     expect((await row.find({ type: 'Text', text: /Ctrl/ }))?.text).toBe('Ctrl · X · ⇥')
     const texts = (await row.findAll({ type: 'Text' })).map(text => text.text)
-    expect(['←', 'A', 'S', 'D', 'F', 'G', 'B', 'M', '→'].every(key => texts.includes(key))).toBe(true)
+    expect(['←', 'A', 'S', 'D', 'F', 'G', 'B', 'N', 'M', '→'].every(key => texts.includes(key))).toBe(true)
     const hotkeys = Object.fromEntries((await row.findAll({ type: 'Button' })).map(button => [button.key, button.props.hotkey]))
-    expect(hotkeys).toMatchObject({ play: 'a', hold: 's', pause: 'd', freeze: 'f', stop: 'g', ring: 'b', addnote: 'm' })
+    expect(hotkeys).toMatchObject({ play: 'a', hold: 's', pause: 'd', freeze: 'f', stop: 'g', addnote: 'b', pending: 'n', ring: 'm' })
     await row.unmount()
   })
 
@@ -184,12 +184,12 @@ for (const surface of ['terminal', 'vscode'] as const) {
     await ui.unmount()
   })
 
-  test(`all the buttons share one row, which wraps by groups only when the band is too narrow, on ${surface}`, async ($, on) => {
+  test(`all the buttons share one row that never wraps, on ${surface}`, async ($, on) => {
     on('state.get', () => ({ value: { value: viewOf({ flag: 'hold', holdPhase: 'held', notes: 2, showInfo: true }), version: 1 }}))
     const ui = await $.ui.mount({ ...BAND, surface })
 
     const header = headerOf((await ui.drawn()) as Node)
-    expect(header.props.flexWrap).toBe('wrap')
+    expect(header.props.flexWrap).toBe('nowrap')
     expect(['info', 'harder', 'addnote', 'pending', 'ring'].every(key => keysIn(header).includes(key))).toBe(true)
     await ui.unmount()
   })
