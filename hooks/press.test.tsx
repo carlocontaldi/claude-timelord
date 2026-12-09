@@ -817,6 +817,24 @@ test('Leave it writes the prompt that goes on in a new session, copies it and sa
   expect(engine.toasts).toContain(`Left as it is. A prompt to go on in a new session is on your clipboard and in ${LAST_CALL_PROMPT}; with Goon, /goon continue there fills it in.`)
 })
 
+test('Leave it on a surface whose clipboard does not take the prompt says only where the file is', async ($, on) => {
+  const engine = fakeEngine(on)
+  fakeSteps(on)
+  lastCallWorld(on, 'Leave it', 'Saved.')
+  on('ui.copy', () => ({ value: { isCopied: false, reason: 'no-surface' } }))
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await $.session.measure(measured(windowAt('five_hour', 99, new Date(Date.now() + 5 * 3_600_000).toISOString())))
+  await lastCallEntered(engine)
+  await step($)
+
+  await $.turn.complete({ turnId: 'turn-1', reason: 'answer', answer: 'done', durationMs: 5, isAborted: false })
+  await until(() => engine.toasts.some(toast => toast.startsWith('Left as it is.')))
+
+  expect(engine.files.get(LAST_CALL_PROMPT)).toContain('That session named no progress file')
+  expect(engine.toasts).toContain(`Left as it is. A prompt to go on in a new session is in ${LAST_CALL_PROMPT}; with Goon, /goon continue there fills it in.`)
+})
+
 test('a dismissed question leaves it, and a reset within the cache window marks Resume here as cheapest', async ($, on) => {
   const engine = fakeEngine(on)
   fakeSteps(on)

@@ -1459,8 +1459,8 @@ async function setUp($: EngineInterface, sessionCwd: string, isTerminal: boolean
 
 function recordCost(agentId: string | undefined, cost: number): void {
   sessionCost += cost
-  if (agentId === undefined && cost > 0) lastMainCost = cost // a request with no usage reported keeps the last size
-  else agentCosts.set(agentId, cost)
+  if (agentId !== undefined) agentCosts.set(agentId, cost)
+  else if (cost > 0) lastMainCost = cost // a request with no usage reported keeps the last size
 }
 
 function recordUsage(usage: { input_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number; ephemeral_1h_input_tokens?: number } | null) {
