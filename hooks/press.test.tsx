@@ -21,7 +21,7 @@ type Engine = {
   files: Map<string, string>; store: Map<string, unknown>; runs: string[][]; aborted: string[]; submitted: string[]; toasts: string[]
   failing: Set<string>; appended: string[]; refusal: { reason?: string }; logs: string[]; notices: string[]; clock: { nowMs: number }
   missing: Set<string>; absent: Set<string>; env: Map<string, string>; slowWaitFailures: { count: number }
-  stall: { on: boolean; release?: () => void }
+  stall: { on: boolean; release?: () => void }; slowWrites: Set<string>
 } // fmt: skip
 
 // Stands in for the engine and the file system: each `$` call the mod makes is answered here.
@@ -58,6 +58,7 @@ function fakeEngine(on: Parameters<TestBody>[1]): Engine {
   const missing = new Set<string>() // interpreters that fail the mod's Python check
   const absent = new Set<string>() // programs not installed: the engine rejects the run, as 2.1.333 does
   const slowWaitFailures = { count: 0 } // waits that fail only after a while, as one the run timeout ends
+  const slowWrites = new Set<string>() // files whose write lands only after other work has run, as on a slow disk
   const env = new Map([['HOME', '/home/t']])
   const stall: { on: boolean; release?: () => void } = { on: false } // a note the engine has not yet let into the turn
   let isTurnRunning = false
@@ -149,8 +150,9 @@ function fakeEngine(on: Parameters<TestBody>[1]): Engine {
   })
   on('fs.exists', (_, e) => ({ value: files.has(e.path) }))
   on('fs.read', (_, e) => ({ value: files.get(e.path) ?? '' }))
-  on('fs.write', (_, e) => {
+  on('fs.write', async (_, e) => {
     if (failing.has(Files.key(e.path))) throw new Error('disk full')
+    if (slowWrites.has(Files.key(e.path))) await new Promise(resolve => setTimeout(resolve, 50))
     files.set(e.path, e.text)
     return { value: undefined }
   })
@@ -161,7 +163,7 @@ function fakeEngine(on: Parameters<TestBody>[1]): Engine {
     return { value: undefined }
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  return { files, store, runs, aborted, submitted, toasts, failing, appended, refusal, logs, notices, clock, missing, absent, env, slowWaitFailures, stall }
+  return { files, store, runs, aborted, submitted, toasts, failing, appended, refusal, logs, notices, clock, missing, absent, env, slowWaitFailures, stall, slowWrites }
 }
 
 // The tick runs as fast as the event loop lets it; under load one pass can take longer than a fixed wait.
@@ -326,7 +328,7 @@ test('a new week replaces the ratio once its own span is long enough', async ($,
   expect(engine.store.get('weeklyRatio')).toEqual({ k: 23 / 4, span: 4, week: WEEK_RESET })
 })
 
-test('an idle session is not told, and its next working turn is though no whole point moves', async ($, on) => {
+test('an idle session with no running agent is not told, and its next working turn is though no whole point moves', async ($, on) => {
   const engine = fakeEngine(on)
   await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
 
@@ -959,6 +961,125 @@ test('a question dismissed with Esc, or with no one to ask, lets Last call go ah
 
   expect(engine.appended[0]?.startsWith(LAST_CALL_START)).toBe(true)
   expect(lastCall(engine).isRing).toBe(false)
+})
+
+function backgroundAgent(on: Parameters<TestBody>[1], status: 'running' | 'completed') {
+  const sent: string[] = []
+  on('agent.list', () => ({ value: [{ id: 'bg-1', description: 'task', type: 'general-purpose', status, kind: 'local_agent' }] as never }))
+  on('session.send', (_, e) => {
+    sent.push(e.text)
+    return { isDelivered: true }
+  })
+  return sent
+}
+
+test('an idle session whose background agent reaches 99% is asked; Save and stop sends the note as a prompt', async ($, on) => {
+  const engine = fakeEngine(on)
+  fakeSteps(on)
+  const world = proceedWorld(on)
+  const sentToAgent = backgroundAgent(on, 'running')
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+
+  await $.session.measure(measured(windowAt('five_hour', 99, LATER)))
+  await until(() => world.answer !== undefined)
+  const whileAsking = engine.files.has(ASKING)
+  world.answer?.('Save and stop')
+  await until(() => engine.submitted.length > 0 && sentToAgent.length > 0)
+  await $.turn.start({ turnId: 'turn-1', text: engine.submitted[0] ?? '' })
+  await step($)
+  await $.turn.complete({ turnId: 'turn-1', reason: 'answer', answer: 'Saved.', durationMs: 5, isAborted: false })
+  await until(() => world.after.length > 0)
+
+  expect(whileAsking).toBe(true)
+  expect(engine.appended).toEqual([])
+  expect(engine.submitted).toHaveLength(1)
+  expect(engine.submitted[0]?.startsWith(LAST_CALL_START)).toBe(true)
+  expect(sentToAgent).toEqual(['Usage limit almost reached. Stop now: return what you have, marked incomplete, and what is left. Start nothing new.'])
+  expect(world.after[0]).toMatch(/What then\?$/)
+})
+
+test('a Last call for a background agent, dismissed with Esc while idle, still sends the note as a prompt', async ($, on) => {
+  const engine = fakeEngine(on)
+  const world = proceedWorld(on)
+  backgroundAgent(on, 'running')
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.session.measure(measured(windowAt('five_hour', 99, LATER)))
+  await until(() => world.answer !== undefined)
+
+  world.answer?.()
+  await until(() => engine.submitted.length > 0 && engine.files.has(LAST_CALL))
+
+  expect(engine.submitted[0]?.startsWith(LAST_CALL_START)).toBe(true)
+  expect(lastCall(engine)).toMatchObject({ choice: 'ask', isRing: false })
+})
+
+test('an idle session with a running background agent sends nothing on Keep working', async ($, on) => {
+  const engine = fakeEngine(on)
+  const world = proceedWorld(on)
+  const sentToAgent = backgroundAgent(on, 'running')
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.session.measure(measured(windowAt('five_hour', 99, LATER)))
+  await until(() => world.answer !== undefined)
+
+  world.answer?.('Keep working')
+  await until(() => engine.toasts.some(toast => toast.startsWith('Last call dismissed')))
+
+  expect([...engine.appended, ...engine.submitted, ...sentToAgent]).toEqual([])
+  expect(Object.keys(engine.store.get('lastCallTold') as object)).toEqual([`sess-1234 five_hour@${LATER}`])
+})
+
+test('an idle session in Stop is not asked about a reading its agent sent before Stop held it; at Play it is', async ($, on) => {
+  const engine = fakeEngine(on)
+  const world = proceedWorld(on)
+  backgroundAgent(on, 'running')
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'timelord', args: 'stop' })
+
+  await $.session.measure(measured(windowAt('five_hour', 99, LATER)))
+  await settleNotes()
+  const inStop = [...world.asked]
+  await $.command.run({ command: 'timelord', args: 'play' })
+  await $.session.measure(measured(windowAt('five_hour', 99.2, LATER)))
+  await until(() => world.asked.length > 0)
+
+  expect(inStop).toEqual([])
+  expect(world.asked).toHaveLength(1)
+  expect(engine.submitted).toEqual([])
+})
+
+test('a Stop pressed while the idle question is open puts Last call off until Play: the Stop holds', async ($, on) => {
+  const engine = fakeEngine(on)
+  const world = proceedWorld(on)
+  backgroundAgent(on, 'running')
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.session.measure(measured(windowAt('five_hour', 99, LATER)))
+  await until(() => world.answer !== undefined)
+
+  await $.command.run({ command: 'timelord', args: 'stop' })
+  world.answer?.('Save and stop')
+  await until(() => engine.toasts.some(toast => toast.startsWith('Last call put off')))
+  const inStop = { submitted: [...engine.submitted], isStopped: engine.files.has(`${DIR}/stopped/sess-1234`) }
+  world.answer = undefined
+  await $.command.run({ command: 'timelord', args: 'play' })
+  await $.session.measure(measured(windowAt('five_hour', 99.3, LATER)))
+  await until(() => world.answer !== undefined)
+
+  expect(inStop).toEqual({ submitted: [], isStopped: true })
+  expect(engine.files.has(LAST_CALL)).toBe(false)
+  expect(world.asked).toHaveLength(2)
+})
+
+test('an idle session whose agents have all finished is not asked', async ($, on) => {
+  const engine = fakeEngine(on)
+  const world = proceedWorld(on)
+  backgroundAgent(on, 'completed')
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+
+  await $.session.measure(measured(windowAt('five_hour', 99, LATER)))
+  await settleNotes()
+
+  expect(world.asked).toEqual([])
+  expect([...engine.appended, ...engine.submitted]).toEqual([])
 })
 
 test('Timelord\'s own question is not held by Hold', async ($, on) => {
@@ -2667,8 +2788,10 @@ test('the slider arrow on Stop does not stop the turn at once', async ($, on) =>
 test('while Stop waits, a running subagent goes on with its own tools and steps', async ($, on) => {
   const engine = fakeEngine(on)
   const sent = countedSteps(on)
+  on('agent.spawn', () => ({ model: 'm', agentId: 'sub-1' }))
   await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
   await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await $.agent.spawn({ prompt: 'p', description: 'fg work', tool_use_id: 'toolu_fg', background: false } as never)
   await $.command.run({ command: 'timelord', args: 'stop' })
 
   const ran = await $.tool.call({ tool: 'Bash', command: 'true', tool_use_id: 'tool-2', agentId: 'sub-1' })
@@ -2728,6 +2851,221 @@ test('a turn that starts in Stop, as a finished background task starts one, make
   await ui.press({ key: 'play' })
   expect(engine.submitted).toEqual(['Go on.'])
   await ui.unmount()
+})
+
+const STOPPED = `${DIR}/stopped/sess-1234`
+const isWaitingOnStop = (engine: Engine) => helperCalls(engine, 'wait-held').some(argv => argv.includes(STOPPED))
+
+test('a background agent waits under Stop before its next request and goes on at Play', async ($, on) => {
+  const engine = fakeEngine(on)
+  const sent = countedSteps(on)
+  on('agent.spawn', () => ({ model: 'm', agentId: 'bg-1' }))
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await $.agent.spawn({ prompt: 'p', description: 'bg work', tool_use_id: 'toolu_ag', background: true } as never)
+  await $.command.run({ command: 'timelord', args: 'stop' })
+
+  const held = step($, 'bg-1')
+  await until(() => isWaitingOnStop(engine))
+  const whileStopped = sent.count
+  await $.command.run({ command: 'timelord', args: 'play' })
+  await held
+
+  expect(whileStopped).toBe(0)
+  expect(sent.count).toBe(1)
+  expect(engine.files.has(STOPPED)).toBe(false)
+})
+
+test('with Claude idle under Stop, any agent step waits for Play, also one spawned before a reload', async ($, on) => {
+  const engine = fakeEngine(on)
+  const sent = countedSteps(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'timelord', args: 'stop' })
+
+  const held = step($, 'sub-old')
+  await until(() => isWaitingOnStop(engine))
+  const whileStopped = sent.count
+  await $.command.run({ command: 'timelord', args: 'play' })
+  await held
+
+  expect(whileStopped).toBe(0)
+  expect(sent.count).toBe(1)
+})
+
+test('under Stop a background agent\'s own subagent waits too, though the turn still runs', async ($, on) => {
+  const engine = fakeEngine(on)
+  const sent = countedSteps(on)
+  on('agent.spawn', (_, e) => ({ model: 'm', agentId: e.description === 'bg work' ? 'bg-1' : 'bg-child' }))
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await $.agent.spawn({ prompt: 'p', description: 'bg work', tool_use_id: 'toolu_bg', background: true } as never)
+  await $.agent.spawn({ prompt: 'p', description: 'child', tool_use_id: 'toolu_c', background: false, parentAgentId: 'bg-1' } as never)
+  await $.command.run({ command: 'timelord', args: 'stop' })
+
+  const held = step($, 'bg-child')
+  await until(() => isWaitingOnStop(engine))
+  const whileStopped = sent.count
+  await $.command.run({ command: 'timelord', args: 'play' })
+  await held
+
+  expect(whileStopped).toBe(0)
+  expect(sent.count).toBe(1)
+})
+
+test('under Stop an agent started before a reload waits, though the turn still runs', async ($, on) => {
+  const engine = fakeEngine(on)
+  const sent = countedSteps(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await $.command.run({ command: 'timelord', args: 'stop' })
+
+  const held = step($, 'sub-old')
+  await until(() => isWaitingOnStop(engine))
+  const whileStopped = sent.count
+  await $.command.run({ command: 'timelord', args: 'play' })
+  await held
+
+  expect(whileStopped).toBe(0)
+  expect(sent.count).toBe(1)
+})
+
+test('under Stop a foreground subagent that steps before its spawn returns is not held', async ($, on) => {
+  const engine = fakeEngine(on)
+  const sent = countedSteps(on)
+  const spawn = { isStarted: false, finish: () => {} }
+  on('agent.spawn', () => new Promise(resolve => {
+    spawn.isStarted = true
+    spawn.finish = () => resolve({ model: 'm', agentId: 'fg-1' })
+  }))
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await $.command.run({ command: 'timelord', args: 'stop' })
+  const spawned = $.agent.spawn({ prompt: 'p', description: 'fg work', tool_use_id: 'toolu_fg', background: false } as never)
+  await until(() => spawn.isStarted)
+
+  await step($, 'fg-1')
+  spawn.finish()
+  await spawned
+
+  expect(sent.count).toBe(1)
+  expect(isWaitingOnStop(engine)).toBe(false)
+})
+
+test('an agent step that comes while Stop is being set waits for it, though the stop file is slow to write', async ($, on) => {
+  const engine = fakeEngine(on)
+  const sent = countedSteps(on)
+  engine.slowWrites.add(STOPPED)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+
+  const stopping = $.command.run({ command: 'timelord', args: 'stop' })
+  const stepped = step($, 'sub-old')
+  await stopping
+  await until(() => isWaitingOnStop(engine))
+  const whileStopped = sent.count
+  await $.command.run({ command: 'timelord', args: 'play' })
+  await stepped
+
+  expect(whileStopped).toBe(0)
+  expect(sent.count).toBe(1)
+})
+
+test('two state changes at once end with the files of the later one', async ($, on) => {
+  const engine = fakeEngine(on)
+  engine.slowWrites.add(STOPPED)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+
+  await Promise.all([$.command.run({ command: 'timelord', args: 'stop' }), $.command.run({ command: 'timelord', args: 'hold' })])
+
+  expect(engine.files.has(HELD)).toBe(true)
+  expect(engine.files.has(STOPPED)).toBe(false)
+})
+
+test('a stop file that cannot be written still stops the turn, and says background agents keep running', async ($, on) => {
+  const engine = fakeEngine(on)
+  const sent = countedSteps(on)
+  engine.failing.add(STOPPED)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+
+  await $.command.run({ command: 'timelord', args: 'stop' })
+  await step($, 'sub-old')
+  await step($)
+
+  expect(engine.toasts.some(toast => toast.startsWith('Stop could not write its file'))).toBe(true)
+  expect(sent.count).toBe(1) // the agent goes on; main's request is cancelled
+  expect(engine.aborted).toEqual(['turn-1'])
+})
+
+test('an agent held by Hold stays held when Hold turns into Stop', async ($, on) => {
+  const engine = fakeEngine(on)
+  const sent = countedSteps(on)
+  engine.slowWrites.add(STOPPED) // the hold file goes before the stop file is there: the agent must not slip through
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'timelord', args: 'hold' })
+  const held = step($, 'sub-old')
+  await until(() => helperCalls(engine, 'wait-held').some(argv => argv.includes(HELD)))
+
+  await $.command.run({ command: 'timelord', args: 'stop' })
+  await until(() => isWaitingOnStop(engine))
+  const whileStopped = sent.count
+  await $.command.run({ command: 'timelord', args: 'play' })
+  await held
+
+  expect(whileStopped).toBe(0)
+  expect(sent.count).toBe(1)
+})
+
+test('under Stop the subagent of a background agent not seen spawning waits, though the turn still runs', async ($, on) => {
+  const engine = fakeEngine(on)
+  const sent = countedSteps(on)
+  on('agent.spawn', () => ({ model: 'm', agentId: 'child' }))
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await $.agent.spawn({ prompt: 'p', description: 'child', tool_use_id: 'toolu_c', background: false, parentAgentId: 'bg-unseen' } as never)
+  await $.command.run({ command: 'timelord', args: 'stop' })
+
+  const held = step($, 'child')
+  await until(() => isWaitingOnStop(engine))
+  const whileStopped = sent.count
+  await $.command.run({ command: 'timelord', args: 'play' })
+  await held
+
+  expect(whileStopped).toBe(0)
+  expect(sent.count).toBe(1)
+})
+
+test('under Stop a foreground subagent of a foreground subagent finishes too', async ($, on) => {
+  const engine = fakeEngine(on)
+  const sent = countedSteps(on)
+  on('agent.spawn', (_, e) => ({ model: 'm', agentId: e.description === 'outer' ? 'fg-a' : 'fg-b' }))
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await $.agent.spawn({ prompt: 'p', description: 'outer', tool_use_id: 'toolu_a', background: false } as never)
+  await $.agent.spawn({ prompt: 'p', description: 'inner', tool_use_id: 'toolu_b', background: false, parentAgentId: 'fg-a' } as never)
+  await $.command.run({ command: 'timelord', args: 'stop' })
+
+  await step($, 'fg-b')
+
+  expect(sent.count).toBe(1)
+  expect(isWaitingOnStop(engine)).toBe(false)
+})
+
+test('a background agent waiting under Stop stays held when Stop turns into Hold', async ($, on) => {
+  const engine = fakeEngine(on)
+  const sent = countedSteps(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'timelord', args: 'stop' })
+  const held = step($, 'sub-old')
+  await until(() => isWaitingOnStop(engine))
+
+  await $.command.run({ command: 'timelord', args: 'hold' })
+  await until(() => helperCalls(engine, 'wait-held').some(argv => argv.includes(HELD)))
+  const whileHeld = sent.count
+  await $.command.run({ command: 'timelord', args: 'play' })
+  await held
+
+  expect(whileHeld).toBe(0)
+  expect(sent.count).toBe(1)
 })
 
 test('Esc while Stop winds down counts as the stop, so Play sends Go on.', async ($, on) => {

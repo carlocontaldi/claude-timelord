@@ -1,6 +1,6 @@
 {
   "name": "timelord",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Pause a Claude Code session with five states, Play, Hold, Pause, Freeze and Stop, with notes, a free-window countdown and token-cost estimates. Linux and Windows.",
   "author": { "name": "Carlo Contaldi" },
   "license": "MIT",

@@ -87,7 +87,7 @@ const TOO_LITTLE_TO_FREEZE = 'too little free window is left to freeze safely.'
 const STOPPED_TOOL = 'Not run: the user stopped the turn before this tool started. Run it again if it is still needed.'
 const STOP_NOW_TEXT = 'the reply being written is cut, running commands move to the background, and resuming costs one more request.'
 
-type Paths = { dir: string; state: string; control: string; held: string; asking: string; notes: string; inflight: string; helper: string }
+type Paths = { dir: string; state: string; control: string; held: string; stopped: string; asking: string; notes: string; inflight: string; helper: string }
 type Origin = 'band' | 'remote' | 'esc' | 'prompt' | 'auto-thaw'
 type NoteOutcome = 'prompt' | 'live' | 'queued' | 'refused'
 
@@ -176,8 +176,12 @@ let activeHolds = 0
 let notesLock: Promise<unknown> = Promise.resolve()
 let inflightLock: Promise<unknown> = Promise.resolve()
 let toolsLock: Promise<unknown> = Promise.resolve()
+let flagLock: Promise<unknown> = Promise.resolve()
 let ticker: { cancel: () => void } | undefined
 const toolEndsAtMs = new Map<string, number>()
+const backgroundAgents = new Set<string>()
+const foregroundAgents = new Set<string>() // a turn waits on them: Stop lets them finish
+let pendingForegroundSpawns = 0 // the spawn returns its id before the agent's first step (seen on 2.1.340): a guard
 
 async function run($: EngineInterface, argv: readonly string[], timeoutMs = 10_000) {
   return $.process.run(argv, { timeoutMs })
@@ -211,6 +215,17 @@ async function setHeld($: EngineInterface, isOn: boolean): Promise<void> {
   else await helper($, ['rm', paths!.held])
 }
 
+// Background agents wait on this file under Stop; the turn Stop ends waits on nothing, so a failed write only warns.
+async function setStopped($: EngineInterface, isOn: boolean): Promise<void> {
+  if (!isOn) {
+    await helper($, ['rm', paths!.stopped])
+    return
+  }
+  await $.fs.write(paths!.stopped, String(Date.now())).catch(err => {
+    $.ui.toast(`Stop could not write its file (${err}), so background agents keep running.`)
+  })
+}
+
 // One freeze or thaw at a time: a sweep that overlaps a thaw would re-freeze shells after leaving Pause.
 function withToolsLock<T>(work: () => Promise<T>): Promise<T> {
   const done = toolsLock.then(work)
@@ -229,15 +244,15 @@ async function thawTools($: EngineInterface): Promise<void> {
 }
 
 // $.clock.sleep would spend the hook's 10 s budget; time inside $.process.run does not.
-async function holdWhileHeld($: EngineInterface, signal: AbortSignal, where: string, maxMs = Infinity): Promise<number> {
+async function holdWhileHeld($: EngineInterface, signal: AbortSignal, where: string, maxMs = Infinity, path = paths!.held): Promise<number> {
   const startedAt = await $.clock.now()
   $.ui.log(`${stateOf(flag)} ${where}`)
   activeHolds += 1
   try {
     await refresh($) // Hold turns from blinking green to yellow as soon as it lands
-    while (!signal.aborted && (await isHeld($)) && (await $.clock.now()) - startedAt < maxMs) {
+    while (!signal.aborted && paths && (await $.fs.exists(path)) && (await $.clock.now()) - startedAt < maxMs) {
       const sliceStartedAt = await $.clock.now()
-      const waited = await helper($, ['wait-held', '--path', paths!.held, '--seconds', String(WAIT_SLICE_S)], WAIT_TIMEOUT_MS)
+      const waited = await helper($, ['wait-held', '--path', path, '--seconds', String(WAIT_SLICE_S)], WAIT_TIMEOUT_MS)
       // A helper that fails at once (no Python, a missing script) would make this loop spin: the band shows why.
       if (waited.exitCode !== 0 && (await $.clock.now()) - sliceStartedAt < FAILED_AT_ONCE_MS) break
     }
@@ -496,11 +511,13 @@ async function sendQueued($: EngineInterface): Promise<void> {
   if (notes) await submitOwn($, notes, noteBody(notes))
 }
 
-// Every measure is checked: one seen while idle is not flagged again for the next turn unless a whole point moves.
+// Every measure is checked. An idle main conversation is told only in Play while a background agent spends the window
+// (seen 12-09: one took it from 99% to the limit unseen); otherwise the agent is held, or the next turn's first step checks.
 async function onRateLimits($: EngineInterface, limits: readonly SessionRateLimit[], hasMoved: boolean): Promise<void> {
   if (!paths) return
   await learnFromReading($, limits)
-  if (isTurnRunning) await sendLastCall($, limits) // first, so the note makes the next request
+  const isAgentSpending = flag === 'play' && (await isAgentRunning($)) // the note's own prompt would end a Stop
+  if (isTurnRunning || isAgentSpending) await sendLastCall($, limits) // first, so the note makes the next request
   if (hasMoved) await helper($, ['append', `${paths.dir}/usage.jsonl`, '--', JSON.stringify({ at: await $.clock.now(), sessionId, limits })])
 }
 
@@ -591,12 +608,18 @@ async function decideProceed($: EngineInterface, decision: Decision, isDecided: 
 
 // A step hook's own submit the engine refuses: asked from one, a note for the running turn waits for the tick.
 async function goAhead($: EngineInterface, near: SessionRateLimit, key: string, isFromStep: boolean): Promise<void> {
-  $.ui.toast(`Last call: ${limitLabel(near.kind)} at ${near.percentUsed}%. Claude is being told to save its work.`)
-  const onRefused = async () => {
+  const putOff = async () => {
     lastCallWindows.delete(key) // tried again at the next reading
     await storeTold($, key, false)
   }
-  await deliverLastCall($, near, false, onRefused, isFromStep)
+  if (flag === 'stop' && !isTurnRunning) {
+    // Stop came while the question was open: the note's own prompt would end it and release the held agents.
+    await putOff()
+    $.ui.toast('Last call put off: Timelord is on Stop, so it asks again after Play.')
+    return
+  }
+  $.ui.toast(`Last call: ${limitLabel(near.kind)} at ${near.percentUsed}%. Claude is being told to save its work.`)
+  await deliverLastCall($, near, false, putOff, isFromStep)
 }
 
 // The main step Claude was held at is cancelled unsent, so the note is the first thing the next turn reads.
@@ -837,10 +860,38 @@ async function deliverLastCall($: EngineInterface, near: SessionRateLimit | unde
       },
     })
   }
-  for (const agent of await $.agent.list().catch(() => [])) {
-    if (agent.status !== 'running') continue
+  for (const agent of await runningAgents($)) {
     await $.session.send({ to: { agentId: agent.id }, text: isRing ? RING_SUBAGENT_NOTE : SUBAGENT_NOTE }).catch(err => $.ui.log(`timelord: ${err}`, { to: 'debug' }))
   }
+}
+
+// Stop lets the turn's running step land, a foreground subagent's included; work in the background waits for Play.
+// An agent not seen spawning (started before a reload) counts as background, unless a foreground spawn has not returned.
+function isBackgroundStep(agentId: string | undefined): boolean {
+  if (agentId === undefined) return false
+  if (!isTurnRunning || backgroundAgents.has(agentId)) return true
+  return !foregroundAgents.has(agentId) && pendingForegroundSpawns === 0
+}
+
+// The state can change while an agent waits, so it goes on only once neither Stop nor a hold applies to it.
+async function holdAgent($: EngineInterface, agentId: string, signal: AbortSignal): Promise<void> {
+  while (paths && !signal.aborted) {
+    await flagLock // a state change under way has not put its file in place yet
+    const isStopped = flag === 'stop' && isBackgroundStep(agentId)
+    if (!isStopped && !(await isHeld($))) return
+    const where = isStopped ? 'before the next request of a background agent' : 'before the next request'
+    const waitedMs = await holdWhileHeld($, signal, where, Infinity, isStopped ? paths.stopped : paths.held)
+    const stillApplies = isStopped ? flag === 'stop' : paths !== undefined && (await isHeld($))
+    if (waitedMs < FAILED_AT_ONCE_MS && stillApplies) return // the wait failed at once (no helper, no file): no spinning
+  }
+}
+
+async function runningAgents($: EngineInterface) {
+  return (await $.agent.list().catch(() => [])).filter(agent => agent.status === 'running')
+}
+
+async function isAgentRunning($: EngineInterface): Promise<boolean> {
+  return (await runningAgents($)).length > 0
 }
 
 // A turn whose readings stay inside one whole point raises no measure: each main step reads them (a free call).
@@ -1070,7 +1121,18 @@ async function startFreeze($: EngineInterface, nowMs: number): Promise<boolean> 
   return started.exitCode === 0
 }
 
-async function setFlag($: EngineInterface, target: FlagId, origin: Origin): Promise<void> {
+// One state change at a time, so the hold and stop files always end up matching the state in force.
+function withFlagLock<T>(work: () => Promise<T>): Promise<T> {
+  const done = flagLock.then(work)
+  flagLock = done.catch(() => undefined)
+  return done
+}
+
+function setFlag($: EngineInterface, target: FlagId, origin: Origin): Promise<void> {
+  return withFlagLock(() => applyFlag($, target, origin))
+}
+
+async function applyFlag($: EngineInterface, target: FlagId, origin: Origin): Promise<void> {
   if (!paths || target === flag) return
   const nowMs = await $.clock.now()
   const previous = flag
@@ -1082,11 +1144,16 @@ async function setFlag($: EngineInterface, target: FlagId, origin: Origin): Prom
   stoppingTurnId = target === 'stop' && isTurnRunning ? mainTurnId : undefined
   if (target === 'stop') wasStoppedNow = false
   if (target === 'freeze') {
-    if (!(await startFreeze($, nowMs))) await setFlag($, 'hold', 'auto-thaw')
+    if (!(await startFreeze($, nowMs))) await applyFlag($, 'hold', 'auto-thaw')
     return
   }
   thawAtMs = null
-  await setHeld($, target === 'hold' || target === 'pause')
+  // The new state's file first: an agent woken by the old one going must find it.
+  const isHoldNow = target === 'hold' || target === 'pause'
+  if (isHoldNow) await setHeld($, true)
+  if (target === 'stop') await setStopped($, true)
+  if (!isHoldNow) await setHeld($, false)
+  if (target !== 'stop') await setStopped($, false)
   if (target === 'pause') await sweepTools($)
   // A hold that ended before any step waited on it leaves no one to claim the queue.
   if (target === 'play' && origin !== 'prompt' && (!isTurnRunning || activeHolds === 0)) await sendQueued($)
@@ -1303,7 +1370,7 @@ async function setUp($: EngineInterface, sessionCwd: string, isTerminal: boolean
   isLogStored = isTerminal
   paths = {
     dir, state: `${dir}/sessions/${sessionId}.json`, control: `${dir}/control/${sessionId}.json`,
-    held: `${dir}/held/${sessionId}`, asking: `${dir}/asking/${sessionId}`, notes: `${dir}/notes/${sessionId}.txt`, inflight: `${dir}/inflight/${sessionId}.json`,
+    held: `${dir}/held/${sessionId}`, stopped: `${dir}/stopped/${sessionId}`, asking: `${dir}/asking/${sessionId}`, notes: `${dir}/notes/${sessionId}.txt`, inflight: `${dir}/inflight/${sessionId}.json`,
     helper: `${$.plugin.root}/bin/timelordctl.py`,
   } // fmt: skip
   if (Number(await $.env.get('CLAUDE_STREAM_IDLE_TIMEOUT_MS')) >= 1_800_000) streamSafeS = RAISED_STREAM_STALL_SAFE_S
@@ -1362,7 +1429,7 @@ async function setUp($: EngineInterface, sessionCwd: string, isTerminal: boolean
   await reportUncarriedNotes($)
   await helper($, ['resume-tools', '--session', sessionId]) // a reload or crash in Pause left nothing to thaw them
   if (await $.fs.exists(paths.control)) lastControlSeq = (await readControl($))?.seq ?? ''
-  await helper($, ['rm', paths.held, paths.asking]) // nothing holds at start; a question open at a reload is gone
+  await helper($, ['rm', paths.held, paths.stopped, paths.asking]) // nothing holds at start; a question open at a reload is gone
   flagSinceMs = await $.clock.now()
   await refresh($)
   ticker = $.clock.every(TICK_MS, () => void tick($))
@@ -1404,7 +1471,7 @@ export const register: Register = (on, options) => {
         await thawTools($)
       }
       for (const send of deferredSends.splice(0)) if (send.isRequeued) await keepQueued($, send.text)
-      await helper($, ['rm', paths.state, paths.held, paths.asking], 2000)
+      await helper($, ['rm', paths.state, paths.held, paths.stopped, paths.asking], 2000)
       paths = undefined
     }
     return next(e)
@@ -1512,6 +1579,7 @@ export const register: Register = (on, options) => {
         return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null }
       }
     }
+    if (e.agentId !== undefined) await holdAgent($, e.agentId, next.signal)
     if (e.agentId === undefined && flag === 'stop') {
       // Stop: the request is cancelled unsent, so the turn ends with nothing cut; one a task started waits for Play.
       wasInterrupted = true
@@ -1588,6 +1656,22 @@ export const register: Register = (on, options) => {
     if (!notes) return ran
     await sendUserWords($, notes, { isRequeued: true, isInHook: true, onRefused: () => requeueNotes($, notes) })
     return ran
+  })
+
+  on('agent.spawn', async ($, e, next) => {
+    // Foreground: a turn waits on it, main's or a foreground agent's. A workflow's agents run while the turn goes on, and
+    // the subagents of a background agent, seen or not (one started before a reload), are its work.
+    const isForegroundParent = e.parentAgentId === undefined || foregroundAgents.has(e.parentAgentId)
+    const isBackground = e.background || e.workflow !== undefined || !isForegroundParent
+    if (!isBackground) pendingForegroundSpawns++
+    let started
+    try {
+      started = await next(e)
+    } finally {
+      if (!isBackground) pendingForegroundSpawns--
+    }
+    if (started.deny === undefined && started.agentId) (isBackground ? backgroundAgents : foregroundAgents).add(started.agentId)
+    return started
   })
 
   // The rate-limit windows come from the headers of responses the session gets anyway: no request of its own.

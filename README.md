@@ -99,7 +99,8 @@ Steer box opens below them, and the queued notes below the box.
 - **Countdown.** The band always shows the free window: the time a pause can last before resuming costs extra tokens. It
   ends when the first prompt cache runs out, the main conversation's or a running subagent's.
 - **`ℹ️`.** The state buttons show only their emoji until you press `ℹ️`, which also shows two lines that never wrap:
-  what the state in force does (bold), then what resuming costs (italic), with a token estimate (≈) for going past the window.
+  what the state in force does (bold), then what resuming costs (italic), with a token estimate (≈) for going past the
+  window.
 - **`🔔`.** Rings for Last call (see [Ring](#ring)); `📨` opens the Steer box.
 - **`⌨️`.** Shows a row of keys under the buttons: `Ctrl · X · ⇥` at the left (Ctrl+X, then Tab), then the key of each
   button. The arrow keys `←` and `→` sit under the two arrows.
@@ -181,7 +182,9 @@ Claude is stored by Claude Code. Timelord also stores what happened to the note.
     and resuming costs one more request. Unlike Esc, which ends a running Bash command, the second press moves it to the
     background, where it runs to its end (seen on 2.1.332; other tools were not tried).
   - While Stop is on, Claude makes no request: a turn that a finished background command or another automated message
-    starts is cancelled before its first request and waits for Play.
+    starts is cancelled before its first request and waits for Play. Background agents, their subagents and agents
+    started before a reload wait before their next request until Play; only a subagent the stopped turn waits on (and
+    its own subagents) finishes.
   - Going back to Play sends "Go on." with any notes, but only if a turn was stopped; a turn that answered on its own
     gets nothing. Typing your own prompt resumes too.
 - **Esc** keeps its default behaviour and does not change the state. The one exception is Pause: Esc releases the paused
@@ -220,9 +223,11 @@ stop.
 - **Keep working.** Nothing is sent; Claude works on until the limit stops it, and Goon resumes it as after any limit.
   This window is not asked about again, also after the session is reloaded.
 - **No answer.** Last call goes ahead a minute before the first prompt cache would run out (an hour on a subscription),
-  so waiting never makes resuming cost more; a cache that was already cold when asked (a long tool) has nothing left
-  to lose, so then the question waits for the reset. If the window resets first, the question is dropped. Esc on the question,
-  a `claude -p` run with no one to ask, or a Goon headless run (Goon declines it), goes ahead at once.
+  so waiting never makes resuming cost more; a cache that was already cold when asked (a long tool) has nothing left to
+  lose, so then the question waits for the reset. If the window resets first, the question is dropped. Esc on the
+  question, a `claude -p` run with no one to ask, or a Goon headless run (Goon declines it), goes ahead at once.
+- **Stop while asked.** With Claude idle, a Stop pressed before the answer puts Last call off: the note's prompt would
+  end the Stop, so nothing is sent, and the question comes again at the first reading after Play.
 
 - **Weekly window.** It fires where it leaves the same room in tokens, 1% of a 5-hour window. The readings are whole
   percents, so the 5-hour window serves as the finer meter: once the weekly reading turns 99, Timelord waits the 5-hour
@@ -235,7 +240,9 @@ stop.
   since.
 - **Cost.** It costs no request: Claude Code reads the usage percentage from the headers of the responses the session
   gets anyway, and Timelord checks it whenever Claude Code reports it and before each of Claude's requests.
-- **Who is told.** A session that is idle is not told. Each window is asked about once per session.
+- **Who is told.** A working session, and an idle one in Play while a background agent of it is running (its requests
+  spend the window too): there the note goes out as a new prompt. Another idle session is not told. Each window is asked
+  about once per session.
 - **Big sessions.** Readings round down, so a reading of R leaves at least 100 - R - 1 points. Timelord counts this
   session's requests each time the reading moves, over the last three points. When (100 - R - 1) times the requests per
   point is below 6, a save would not fit, so Last call fires at R, at most 4 points before the set percentage, and the
