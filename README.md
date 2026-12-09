@@ -243,11 +243,14 @@ stop.
 - **Who is told.** A working session, and an idle one in Play while a background agent of it is running (its requests
   spend the window too): there the note goes out as a new prompt. Another idle session is not told. Each window is asked
   about once per session.
-- **Big sessions.** Readings round down, so a reading of R leaves at least 100 - R - 1 points. Timelord counts this
-  session's requests each time the reading moves, over the last three points. When (100 - R - 1) times the requests per
-  point is below 6, a save would not fit, so Last call fires at R, at most 4 points before the set percentage, and the
-  toast says "early". Example (one session on 12-03, not a measurement): requests of about 500k tokens used about 5
-  requests a point, so it would fire at 98%.
+- **Big sessions.** Readings round down, so a reading of R leaves at least 100 - R - 1 points. Timelord adds up what
+  this session's requests cost, its agents' too, with tokens weighed by their API price (cache reads a tenth, cache
+  writes 1.25 or 2 times, output 5 times), and reads what a point costs over the last three points the reading moved.
+  A save is six requests the size of the last main one, plus two for each agent still running (the one it is on and
+  its hand-back). When the room left is smaller than that, Last call fires at R, at most 3 points before the set
+  percentage, and the toast says "early". Another session spending meanwhile makes points look dearer, so Last call
+  comes earlier, never later. Examples (not measurements): requests of about 500k tokens that move a point every 5
+  requests fire at 98%; a session of 12-09 with 520k-token requests and three agents running would have fired at 97%.
 - **The note** goes to the main conversation in your name, worded for the model: Opus and Fable get the goal, Sonnet and
   Haiku the same as numbered steps. The next tool call writes the task's PROGRESS.md (Done, Next, Decisions, what did
   not work, files, open questions), appending with one shell command to a file not read in this session, since the
@@ -271,7 +274,10 @@ with *Resume here*, *Resume in a fresh session* and *Leave it*.
 - *Resume here* adds "cache still warm: cheapest" when the reset comes while the prompt cache still holds the
   conversation, and otherwise warns "cache expired: costly, ≈180k tokens written again" (the size of the conversation,
   an estimate).
-- Dismissing the question means *Leave it*.
+- Dismissing the question means *Leave it*. *Leave it* writes a prompt that goes on with the work in a new session to
+  `~/.claude/last-call/<session id>.prompt.md`, copies it to the clipboard where the surface lets a mod do that (the
+  VS Code panel over SSH may not), and says where it is. With Goon, `/goon continue` in a new session puts the same
+  prompt, plus a digest of the transcript, in the prompt box.
 - The answer goes to `~/.claude/last-call/<session id>.json`, where Claude Goon reads it and does the resuming; without
   Goon nothing more happens.
 - A turn that the limit itself cuts asks nothing, since Goon handles that case on its own.
