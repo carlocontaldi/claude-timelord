@@ -642,6 +642,39 @@ test('a save that would not fit comes at most three points early', async ($, on)
   expect(engine.toasts).toContain('Last call: 5-hour limit at 96% (early, so the save fits). Claude is held until you answer.')
 })
 
+test("points another session spends are left out of a point's cost: Last call comes at 98%, not at 97%", async ($, on) => {
+  const engine = fakeEngine(on)
+  fakeSteps(on)
+  const otherSpends = () => {
+    engine.clock.nowMs += 1000
+    const row = JSON.stringify({ at: engine.clock.nowMs, sessionId: 'sess-other', limits: [] })
+    engine.files.set(`${DIR}/usage.jsonl`, `${engine.files.get(`${DIR}/usage.jsonl`) ?? ''}${row}\n`)
+  }
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await $.session.measure(fiveHourAt(92))
+  for (let percent = 93; percent <= 95; percent++) {
+    engine.clock.nowMs += 1000
+    await steps($, 3)
+    await $.session.measure(fiveHourAt(percent))
+  }
+  for (let percent = 96; percent <= 97; percent++) {
+    otherSpends()
+    await step($)
+    await $.session.measure(fiveHourAt(percent))
+  }
+  await settleNotes()
+  const before = [...engine.appended]
+
+  engine.clock.nowMs += 1000
+  await steps($, 3)
+  await $.session.measure(fiveHourAt(98))
+  await lastCallEntered(engine)
+
+  expect(before).toEqual([])
+  expect(engine.toasts).toContain('Last call: 5-hour limit at 98% (early, so the save fits). Claude is held until you answer.')
+})
+
 test('points another session moves far from the limit do not bring Last call early', async ($, on) => {
   const engine = fakeEngine(on)
   fakeSteps(on)

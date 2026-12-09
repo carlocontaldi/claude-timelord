@@ -63,6 +63,7 @@ const SAVE_REQUESTS_NEEDED = 6
 const AGENT_REQUESTS_TO_STOP = 2
 const EARLY_POINTS_MAX = 3
 const RATE_CHANGES_KEPT = 4 // the cost of a point is read over the last three points the window moved
+const SOLO_POINTS_MIN = 2
 const RESUME_PROMPT = 'Go on.'
 // Goon resumes at the reset plus this; the cache must outlive both to make resuming here the cheap choice.
 const RESUME_AFTER_RESET_MS = 120_000
@@ -134,8 +135,9 @@ let leftPlayAtMs = 0
 let sessionCost = 0 // requestCost of every request this session sent, main and agents
 let lastMainCost = 0
 const agentCosts = new Map<string, number>() // each running agent's last request
-let fiveHourSeen: { percent: number; resetsAt: string } | undefined
+let fiveHourSeen: { percent: number; resetsAt: string; atMs: number; cost: number } | undefined // since the last move
 let fiveHourChanges: { percent: number; cost: number }[] = [] // sessionCost when the reading moved
+let soloSpans: { points: number; cost: number }[] = [] // moves no other session logged a reading during
 let lastCallNote = '' // the Last call note last sent, to find it among the turn's rows
 let proceedAsk: ProceedAsk | undefined
 let isMainAtStep = false // the main step hook runs and its request is not sent yet
@@ -907,25 +909,58 @@ async function lastCallAtStep($: EngineInterface): Promise<void> {
 }
 
 // This session's spending each time the 5-hour reading moved, in this window, so what a point costs is known.
-function learnPointCost(limits: readonly SessionRateLimit[]): void {
+async function learnPointCost($: EngineInterface, limits: readonly SessionRateLimit[]): Promise<void> {
   const window = limits.find(limit => limit.kind === 'five_hour')
   if (!window?.resetsAt) return
-  if (fiveHourSeen?.resetsAt !== window.resetsAt) fiveHourChanges = []
-  else if (window.percentUsed > fiveHourSeen.percent) {
-    fiveHourChanges = [...fiveHourChanges, { percent: window.percentUsed, cost: sessionCost }].slice(-RATE_CHANGES_KEPT)
+  const nowMs = await $.clock.now()
+  const seen = fiveHourSeen
+  if (seen?.resetsAt !== window.resetsAt) {
+    fiveHourChanges = []
+    soloSpans = []
+    fiveHourSeen = { percent: window.percentUsed, resetsAt: window.resetsAt, atMs: nowMs, cost: sessionCost }
+    return
   }
-  fiveHourSeen = { percent: window.percentUsed, resetsAt: window.resetsAt }
+  if (window.percentUsed <= seen.percent) return
+  // Before the await: a step and a measure that both read this move must not count it twice.
+  fiveHourSeen = { percent: window.percentUsed, resetsAt: window.resetsAt, atMs: nowMs, cost: sessionCost }
+  fiveHourChanges = [...fiveHourChanges, { percent: window.percentUsed, cost: sessionCost }].slice(-RATE_CHANGES_KEPT)
+  const span = { points: window.percentUsed - seen.percent, cost: sessionCost - seen.cost }
+  if (span.cost > 0 && !(await hasOtherSessionLogged($, seen.atMs))) soloSpans = [...soloSpans, span].slice(-(RATE_CHANGES_KEPT - 1))
 }
 
-// Points a save would spend. Another session spending meanwhile makes points look dearer: Last call then comes earlier.
-function savePoints(): number | undefined {
+// A session logs a reading each time its own moves, so one that spends shows up in usage.jsonl.
+async function hasOtherSessionLogged($: EngineInterface, sinceMs: number): Promise<boolean> {
+  const log = await $.fs.read(`${paths!.dir}/usage.jsonl`).catch(() => '')
+  for (const line of log.trimEnd().split('\n').reverse()) {
+    try {
+      const row = JSON.parse(line) as { at?: number; sessionId?: string }
+      if (typeof row.at !== 'number' || row.at <= sinceMs) return false
+      if (row.sessionId !== sessionId) return true
+    } catch {
+      // a line cut by a concurrent append
+    }
+  }
+  return false
+}
+
+// What a point costs, from the moves only this session spent (two points at least, as one is read a request late at
+// each end); with fewer, from the last few moves, which other sessions may inflate.
+function pointsPerCost(): number | undefined {
+  const solo = soloSpans.reduce((sum, span) => ({ points: sum.points + span.points, cost: sum.cost + span.cost }), { points: 0, cost: 0 })
+  if (solo.points >= SOLO_POINTS_MIN && solo.cost > 0) return solo.points / solo.cost
   const first = fiveHourChanges[0]
   const last = fiveHourChanges.at(-1)
   // No request of this session in the span: the points were moved elsewhere, which says nothing about its requests.
   if (!first || !last || last.percent <= first.percent || last.cost <= first.cost) return undefined
-  const pointsPerCost = (last.percent - first.percent) / (last.cost - first.cost)
+  return (last.percent - first.percent) / (last.cost - first.cost)
+}
+
+// Points a save would spend: six main requests the size of the last, and what running agents send to stop.
+function savePoints(): number | undefined {
+  const perCost = pointsPerCost()
+  if (perCost === undefined) return undefined
   const agentsCost = [...agentCosts.values()].reduce((sum, cost) => sum + cost, 0)
-  return pointsPerCost * (SAVE_REQUESTS_NEEDED * lastMainCost + AGENT_REQUESTS_TO_STOP * agentsCost)
+  return perCost * (SAVE_REQUESTS_NEEDED * lastMainCost + AGENT_REQUESTS_TO_STOP * agentsCost)
 }
 
 // At the set percentage, or earlier when the room the reading may still leave is less than a save would spend.
@@ -938,7 +973,7 @@ function isFiveHourDue(percent: number): boolean {
 
 // Both windows count the same usage, so their points move in a fixed ratio, measured between weekly crossings.
 async function learnFromReading($: EngineInterface, limits: readonly SessionRateLimit[]): Promise<void> {
-  learnPointCost(limits)
+  await learnPointCost($, limits)
   const now = readingOf(limits)
   if (!now) return
   if (!Number.isInteger(now.fiveHour) || !Number.isInteger(now.weekly)) readingStep = 0.1
@@ -1416,6 +1451,7 @@ async function setUp($: EngineInterface, sessionCwd: string, isTerminal: boolean
   agentCosts.clear()
   fiveHourSeen = undefined
   fiveHourChanges = []
+  soloSpans = []
   lastCallNote = ''
   endRing()
   lastReading = firstCrossing = weeklyEdge = undefined

@@ -245,12 +245,16 @@ stop.
   about once per session.
 - **Big sessions.** Readings round down, so a reading of R leaves at least 100 - R - 1 points. Timelord adds up what
   this session's requests cost, its agents' too, with tokens weighed by their API price (cache reads a tenth, cache
-  writes 1.25 or 2 times, output 5 times), and reads what a point costs over the last three points the reading moved.
-  A save is six requests the size of the last main one, plus two for each agent still running (the one it is on and
-  its hand-back). When the room left is smaller than that, Last call fires at R, at most 3 points before the set
-  percentage, and the toast says "early". Another session spending meanwhile makes points look dearer, so Last call
-  comes earlier, never later. Examples (not measurements): requests of about 500k tokens that move a point every 5
-  requests fire at 98%; a session of 12-09 with 520k-token requests and three agents running would have fired at 97%.
+  writes 1.25 or 2 times, output 5 times), and reads what a point costs over the last three points the reading moved. A
+  save is six requests the size of the last main one, plus two for each agent still running (the one it is on and its
+  hand-back). When the room left is smaller than that, Last call fires at R, at most 3 points before the set percentage,
+  and the toast says "early". Moves during which another session on this machine logged a reading in `usage.jsonl` are
+  left out of what a point costs, since that session spent some of them; at least two points of this session's own moves
+  are needed. Until then the last three moves count, which other sessions' spending can make look dearer, so Last call
+  then comes earlier. Because of that, with two busy sessions Last call now comes later than in 0.8.0; what the other
+  session spends during the save is not in the margin. Sessions on another machine log elsewhere and are not seen.
+  Examples (not measurements): requests of about 500k tokens that move a point every 5 requests fire at 98%; a session
+  of 12-09 with 520k-token requests and three agents running would have fired at 97%.
 - **The note** goes to the main conversation in your name, worded for the model: Opus and Fable get the goal, Sonnet and
   Haiku the same as numbered steps. The next tool call writes the task's PROGRESS.md (Done, Next, Decisions, what did
   not work, files, open questions), appending with one shell command to a file not read in this session, since the
