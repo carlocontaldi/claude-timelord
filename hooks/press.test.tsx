@@ -188,6 +188,7 @@ test('sliding harder from Play enters Hold and sets the hold', async ($, on) => 
 })
 
 const LAST_CALL = '/home/t/.claude/last-call/sess-1234.json'
+const LAST_CALL_PROMPT = '/home/t/.claude/last-call/sess-1234.prompt.md'
 const LAST_CALL_START = 'Last call, a note from the user sent by Timelord: usage limit almost reached.\n'
 const windowAt = (kind: string, percentUsed: number, resetsAt = '2027-01-15T08:00:00.000Z') => ({ kind, percentUsed, resetsAt })
 const measured = (...rateLimits: ReturnType<typeof windowAt>[]) => ({ context: { window: 200_000 }, rateLimits, changed: ['rateLimits' as const] })
@@ -582,6 +583,65 @@ test('a session whose requests are small still gets Last call at 99%', async ($,
   expect(engine.appended[0]?.startsWith(LAST_CALL_START)).toBe(true)
 })
 
+// One point of the 5-hour window spent by `main` main requests and one request of each agent, `points` times from `from`.
+async function spendPoints($: Parameters<TestBody>[0], from: number, points: number, main: number, agents: string[] = []) {
+  for (let percent = from; percent < from + points; percent++) {
+    await steps($, main)
+    for (const agent of agents) await step($, agent)
+    await $.session.measure(fiveHourAt(percent + 1))
+  }
+}
+
+test("a background agent's requests count in what a point costs, so they do not bring Last call early", async ($, on) => {
+  const engine = fakeEngine(on)
+  fakeSteps(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await $.session.measure(fiveHourAt(94))
+  for (let percent = 94; percent < 98; percent++) {
+    await step($)
+    for (let request = 0; request < 10; request++) await step($, 'sub-1')
+    await $.session.measure(fiveHourAt(percent + 1))
+  }
+  await settleNotes()
+
+  expect(engine.appended).toEqual([])
+})
+
+test('the requests running agents send to stop are part of the save, so Last call comes at 97% for them', async ($, on) => {
+  const engine = fakeEngine(on)
+  fakeSteps(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await $.session.measure(fiveHourAt(94))
+  await spendPoints($, 94, 2, 2, ['sub-1', 'sub-2', 'sub-3'])
+  await settleNotes()
+  const before = [...engine.appended]
+
+  await spendPoints($, 96, 1, 2, ['sub-1', 'sub-2', 'sub-3'])
+  await lastCallEntered(engine)
+
+  expect(before).toEqual([])
+  expect(engine.toasts).toContain('Last call: 5-hour limit at 97% (early, so the save fits). Claude is held until you answer.')
+})
+
+test('a save that would not fit comes at most three points early', async ($, on) => {
+  const engine = fakeEngine(on)
+  fakeSteps(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await $.session.measure(fiveHourAt(93))
+  await spendPoints($, 93, 2, 1)
+  await settleNotes()
+  const before = [...engine.appended]
+
+  await spendPoints($, 95, 1, 1)
+  await lastCallEntered(engine)
+
+  expect(before).toEqual([])
+  expect(engine.toasts).toContain('Last call: 5-hour limit at 96% (early, so the save fits). Claude is held until you answer.')
+})
+
 test('points another session moves far from the limit do not bring Last call early', async ($, on) => {
   const engine = fakeEngine(on)
   fakeSteps(on)
@@ -729,6 +789,32 @@ test('when the turn ends after Last call, the answer to the question is kept for
   expect(asked[0]?.question).toMatch(/^Claude saved its work\. Your 5-hour limit resets (at|tomorrow at) \d\d:\d\d \(.+\)\. What then\?$/)
   expect(asked[0]?.options).toEqual(['Resume here (cache expired: costly, ≈45k tokens written again)', 'Resume in a fresh session', 'Leave it'])
   expect(lastCall(engine)).toMatchObject({ choice: 'fresh', progressPath: '/w/PROGRESS.md', isCacheWarm: false })
+})
+
+test('Leave it writes the prompt that goes on in a new session, copies it and says where it is', async ($, on) => {
+  const engine = fakeEngine(on)
+  fakeSteps(on)
+  lastCallWorld(on, 'Leave it', 'Saved.\n/w/PROGRESS.md')
+  const copied: string[] = []
+  on('ui.copy', (_, e) => {
+    copied.push(e.text)
+    return { value: { isCopied: true } }
+  })
+  engine.files.set('/w/PROGRESS.md', '# progress')
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await $.session.measure(measured(windowAt('five_hour', 99, new Date(Date.now() + 5 * 3_600_000).toISOString())))
+  await lastCallEntered(engine)
+  await step($)
+
+  await $.turn.complete({ turnId: 'turn-1', reason: 'answer', answer: 'done', durationMs: 5, isAborted: false })
+  await until(() => engine.files.has(LAST_CALL_PROMPT))
+
+  const prompt = engine.files.get(LAST_CALL_PROMPT) ?? ''
+  expect(prompt).toContain('1. Read /w/PROGRESS.md: that session')
+  expect(copied).toEqual([prompt.trimEnd()])
+  await until(() => engine.toasts.some(toast => toast.startsWith('Left as it is.')))
+  expect(engine.toasts).toContain(`Left as it is. A prompt to go on in a new session is on your clipboard and in ${LAST_CALL_PROMPT}; with Goon, /goon continue there fills it in.`)
 })
 
 test('a dismissed question leaves it, and a reset within the cache window marks Resume here as cheapest', async ($, on) => {

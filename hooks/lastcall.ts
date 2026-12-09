@@ -1,6 +1,6 @@
 // Last call: the note a session gets near a usage limit (or when the user rings for it), and the question Timelord asks once Claude has stopped.
 
-import type { SessionRateLimit } from 'claude-code'
+import type { SessionRateLimit, TurnUsage } from 'claude-code'
 
 export const LAST_CALL_PERCENT_DEFAULT = 99
 export const RESUME_HERE = 'Resume here'
@@ -149,6 +149,29 @@ export function isWeeklyDue(now: Reading, percent: number, edge: Reading | undef
   if (edge.fiveHourResetsAt !== now.fiveHourResetsAt) return true
   const wait = Math.floor((100 - percent) * (ratio - 1) - LAG_POINTS)
   return wait <= 0 || now.fiveHour >= edge.fiveHour + wait
+}
+
+// A request's share of the usage windows: tokens weighted by their API price relative to fresh input. On 12-09 the
+// 5-hour window moved one point per about 0.21M of these, steadily, whoever spent them.
+export function requestCost(usage: Partial<TurnUsage> | null | undefined): number {
+  if (!usage) return 0
+  const written = usage.cache_creation_input_tokens ?? 0
+  const writtenHour = usage.ephemeral_1h_input_tokens ?? 0
+  const writtenFive = usage.ephemeral_5m_input_tokens ?? written - writtenHour
+  return (usage.input_tokens ?? 0) + 1.25 * writtenFive + 2 * writtenHour + 0.1 * (usage.cache_read_input_tokens ?? 0) + 5 * (usage.output_tokens ?? 0)
+}
+
+// What to send a new session to go on by hand after Leave it; Goon's `/goon continue` adds a digest of the transcript.
+export function continuePrompt(sessionId: string, transcriptPath: string, progressPath: string | undefined): string {
+  const first = progressPath
+    ? `1. Read ${progressPath}: that session's own handoff (done, next, decisions, what did not work, open questions).`
+    : '1. That session named no progress file: its last message, at the end of the transcript, may hold the progress.'
+  return [
+    `You are continuing the work of an earlier Claude Code session (${sessionId}), which stopped at Timelord's Last call and saved its progress.`,
+    first,
+    `2. Trust the code, the commits and the files on disk over it. The full transcript is ${transcriptPath}: search it only for a detail the handoff misses; do not read it whole.`,
+    '3. Go on with the first item under Next. Do not redo what is listed as done.',
+  ].join('\n')
 }
 
 export function choiceOf(answer: string): Choice {

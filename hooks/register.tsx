@@ -8,7 +8,7 @@ import {
   FREEZE_MIN_S, RAISED_STREAM_STALL_SAFE_S, STREAM_STALL_SAFE_S, costText, formatLeft, freeWindow, freezeWindowS, NOTE_MAX_ROWS, noteRowsFor, noteRowChars, noteShares,
 } from './window' // fmt: skip
 import {
-  KEEP_WORKING, LAST_CALL_PERCENT_DEFAULT, LEAVE_IT, RING_SUBAGENT_NOTE, SAVE_AND_STOP, SAVE_MS_MAX, SAVE_STEPS_MAX, SUBAGENT_NOTE, choiceOf, fullestWindow, isSameWindows, isTightEdge, isWeeklyDue, lastCallOptions, lastCallQuestion, limitLabel, noteFor, pathOnLastLine, proceedQuestion, ratioBetween, weeklyPercent, zoneName,
+  KEEP_WORKING, LAST_CALL_PERCENT_DEFAULT, LEAVE_IT, RING_SUBAGENT_NOTE, SAVE_AND_STOP, SAVE_MS_MAX, SAVE_STEPS_MAX, SUBAGENT_NOTE, choiceOf, continuePrompt, fullestWindow, isSameWindows, isTightEdge, isWeeklyDue, lastCallOptions, lastCallQuestion, limitLabel, noteFor, pathOnLastLine, proceedQuestion, ratioBetween, requestCost, weeklyPercent, zoneName,
 } from './lastcall' // fmt: skip
 import type { Choice, Reading } from './lastcall'
 
@@ -56,11 +56,13 @@ const RING_IDLE_MAX_MS = 60_000
 const RING_CUT_TEXT = 'Ring: Claude stops at its next step, and the question follows.'
 const LAST_CALL_HELD_TEXT = 'Last call: Claude Code holds the note until the turn ends, so Timelord ended the turn at this step.'
 const STEER_HELD_TEXT = 'Steer: Claude Code holds the note until the turn ends, so Timelord ended the turn at this step; the note starts the next one.'
-// A save takes a few requests (read, write, final answer) and some slack. A session whose last point of the 5-hour
-// window holds fewer gets Last call earlier, but at most EARLY_POINTS_MAX points before the set percentage.
+// A save takes a few main requests (read, write, final answer) and some slack; each running agent finishes its request
+// and sends one more to hand back. When the room the reading leaves holds less than that, Last call comes earlier, but
+// at most EARLY_POINTS_MAX points before the set percentage.
 const SAVE_REQUESTS_NEEDED = 6
-const EARLY_POINTS_MAX = 4
-const RATE_CHANGES_KEPT = 4 // the request rate is read over the last three points the window moved
+const AGENT_REQUESTS_TO_STOP = 2
+const EARLY_POINTS_MAX = 3
+const RATE_CHANGES_KEPT = 4 // the cost of a point is read over the last three points the window moved
 const RESUME_PROMPT = 'Go on.'
 // Goon resumes at the reset plus this; the cache must outlive both to make resuming here the cheap choice.
 const RESUME_AFTER_RESET_MS = 120_000
@@ -129,9 +131,11 @@ let isPanelSurface = false // the band is drawn in the VS Code panel, whose host
 let saveSteps = 0 // main requests that carried the Last call note
 let saveStartMs = 0 // when the first of them went out, moved on by the time spent outside Play
 let leftPlayAtMs = 0
-let mainRequests = 0
+let sessionCost = 0 // requestCost of every request this session sent, main and agents
+let lastMainCost = 0
+const agentCosts = new Map<string, number>() // each running agent's last request
 let fiveHourSeen: { percent: number; resetsAt: string } | undefined
-let fiveHourChanges: { percent: number; requests: number }[] = [] // main requests sent when the reading moved
+let fiveHourChanges: { percent: number; cost: number }[] = [] // sessionCost when the reading moved
 let lastCallNote = '' // the Last call note last sent, to find it among the turn's rows
 let proceedAsk: ProceedAsk | undefined
 let isMainAtStep = false // the main step hook runs and its request is not sent yet
@@ -902,36 +906,39 @@ async function lastCallAtStep($: EngineInterface): Promise<void> {
   await sendLastCall($, usage.rateLimits, true)
 }
 
-// Main requests sent each time the 5-hour reading moved, in this window, so a point's worth of requests is known.
-function learnRequestRate(limits: readonly SessionRateLimit[]): void {
+// This session's spending each time the 5-hour reading moved, in this window, so what a point costs is known.
+function learnPointCost(limits: readonly SessionRateLimit[]): void {
   const window = limits.find(limit => limit.kind === 'five_hour')
   if (!window?.resetsAt) return
   if (fiveHourSeen?.resetsAt !== window.resetsAt) fiveHourChanges = []
   else if (window.percentUsed > fiveHourSeen.percent) {
-    fiveHourChanges = [...fiveHourChanges, { percent: window.percentUsed, requests: mainRequests }].slice(-RATE_CHANGES_KEPT)
+    fiveHourChanges = [...fiveHourChanges, { percent: window.percentUsed, cost: sessionCost }].slice(-RATE_CHANGES_KEPT)
   }
   fiveHourSeen = { percent: window.percentUsed, resetsAt: window.resetsAt }
 }
 
-function requestsPerPoint(): number | undefined {
+// Points a save would spend. Another session spending meanwhile makes points look dearer: Last call then comes earlier.
+function savePoints(): number | undefined {
   const first = fiveHourChanges[0]
   const last = fiveHourChanges.at(-1)
   // No request of this session in the span: the points were moved elsewhere, which says nothing about its requests.
-  if (!first || !last || last.percent <= first.percent || last.requests === first.requests) return undefined
-  return (last.requests - first.requests) / (last.percent - first.percent)
+  if (!first || !last || last.percent <= first.percent || last.cost <= first.cost) return undefined
+  const pointsPerCost = (last.percent - first.percent) / (last.cost - first.cost)
+  const agentsCost = [...agentCosts.values()].reduce((sum, cost) => sum + cost, 0)
+  return pointsPerCost * (SAVE_REQUESTS_NEEDED * lastMainCost + AGENT_REQUESTS_TO_STOP * agentsCost)
 }
 
-// At the set percentage, or earlier when the room the reading may still leave holds fewer requests than a save takes.
+// At the set percentage, or earlier when the room the reading may still leave is less than a save would spend.
 function isFiveHourDue(percent: number): boolean {
   if (percent >= lastCallPercent) return true
-  const rate = requestsPerPoint()
-  if (rate === undefined || percent < lastCallPercent - EARLY_POINTS_MAX) return false
-  return (100 - percent - readingStep) * rate < SAVE_REQUESTS_NEEDED
+  if (percent < lastCallPercent - EARLY_POINTS_MAX) return false
+  const points = savePoints()
+  return points !== undefined && 100 - percent - readingStep < points
 }
 
 // Both windows count the same usage, so their points move in a fixed ratio, measured between weekly crossings.
 async function learnFromReading($: EngineInterface, limits: readonly SessionRateLimit[]): Promise<void> {
-  learnRequestRate(limits)
+  learnPointCost(limits)
   const now = readingOf(limits)
   if (!now) return
   if (!Number.isInteger(now.fiveHour) || !Number.isInteger(now.weekly)) readingStep = 0.1
@@ -1009,10 +1016,23 @@ async function askLastCall($: EngineInterface, marker: LastCall, isRing = false)
   const answer = await $.ui.ask(question, { options: lastCallOptions(isCacheWarm, contextTokens), header: 'Last call' }).catch(() => LEAVE_IT)
   const answered: LastCall = { ...marker, choice: choiceOf(answer), answeredAt: Date.now(), isCacheWarm, ...(progressPath ? { progressPath } : {}) }
   await writeLastCall($, answered)
+  if (answered.choice === 'leave') void offerContinuePrompt($, answered).catch(err => $.ui.log(`timelord: ${err}`, { to: 'debug' }))
   if (!isRing || ringState !== 'asking') return // a new turn since: the Ring is over
   ringMarker = answered
   ringState = answered.choice === 'leave' ? 'saved' : 'continuing'
   if (paths) await refresh($)
+}
+
+// The clipboard of a remote surface (the VS Code panel over SSH) may not take it: the file always does.
+async function offerContinuePrompt($: EngineInterface, marker: LastCall): Promise<void> {
+  const prompt = continuePrompt(marker.sessionId, marker.transcriptPath, marker.progressPath)
+  const file = `${lastCallDir}/${marker.sessionId}.prompt.md`
+  await $.fs.write(file, `${prompt}\n`)
+  const copied = await Promise.resolve()
+    .then(() => $.ui.copy({ text: prompt }))
+    .catch(() => ({ isCopied: false }))
+  const where = copied.isCopied ? `is on your clipboard and in ${file}` : `is in ${file}`
+  $.ui.toast(`Left as it is. A prompt to go on in a new session ${where}; with Goon, /goon continue there fills it in.`)
 }
 
 // Without a hold there is nothing to wait for: the note joins the conversation and is read at the next request.
@@ -1391,7 +1411,9 @@ async function setUp($: EngineInterface, sessionCwd: string, isTerminal: boolean
   isNoteHandedOver = false
   saveSteps = 0
   leftPlayAtMs = 0
-  mainRequests = 0
+  sessionCost = 0
+  lastMainCost = 0
+  agentCosts.clear()
   fiveHourSeen = undefined
   fiveHourChanges = []
   lastCallNote = ''
@@ -1433,6 +1455,12 @@ async function setUp($: EngineInterface, sessionCwd: string, isTerminal: boolean
   flagSinceMs = await $.clock.now()
   await refresh($)
   ticker = $.clock.every(TICK_MS, () => void tick($))
+}
+
+function recordCost(agentId: string | undefined, cost: number): void {
+  sessionCost += cost
+  if (agentId === undefined && cost > 0) lastMainCost = cost // a request with no usage reported keeps the last size
+  else agentCosts.set(agentId, cost)
 }
 
 function recordUsage(usage: { input_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number; ephemeral_1h_input_tokens?: number } | null) {
@@ -1490,6 +1518,7 @@ export const register: Register = (on, options) => {
   on('turn.complete', async ($, e, next) => {
     flushPrompts($)
     if (e.agentId !== undefined) lastRequestEndByLoop.delete(e.agentId)
+    if (e.agentId !== undefined) agentCosts.delete(e.agentId)
     if (e.agentId === undefined && e.turnId === mainTurnId) {
       isTurnRunning = false
       stoppingTurnId = undefined
@@ -1618,11 +1647,11 @@ export const register: Register = (on, options) => {
     }
     const cut = await holdForProceed($, e, next.signal)
     if (cut) return cut
-    if (e.agentId === undefined) mainRequests++
     openStreams++
     try {
       const result = yield* next(e)
       if (e.agentId === undefined) recordUsage(result.usage) // the estimate is for the main conversation's context
+      recordCost(e.agentId, requestCost(result.usage))
       return result
     } finally {
       openStreams--

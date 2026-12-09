@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { choiceOf, fullestWindow, isTightEdge, isWeeklyDue, lastCallOptions, lastCallQuestion, noteFor, pathOnLastLine, proceedQuestion, ratioBetween, resetPhrase, weeklyPercent } from './lastcall'
+import { choiceOf, continuePrompt, fullestWindow, isTightEdge, isWeeklyDue, lastCallOptions, lastCallQuestion, noteFor, pathOnLastLine, proceedQuestion, ratioBetween, requestCost, resetPhrase, weeklyPercent } from './lastcall'
 import type { Reading } from './lastcall'
 
 // Local times, so the phrases hold in any time zone the tests run in.
@@ -121,4 +121,18 @@ test('the note tells Claude to write first, append unread files, name the path p
     expect(note).toContain('no backticks')
     expect(note).toContain('do not commit or push')
   }
+})
+
+test("a request's cost weighs its tokens by their price: cache reads a tenth, writes more, output five times", async () => {
+  const usage = { input_tokens: 1000, cache_read_input_tokens: 500_000, cache_creation_input_tokens: 4000, ephemeral_1h_input_tokens: 4000, output_tokens: 2000 }
+  expect(requestCost(usage)).toBe(1000 + 50_000 + 8000 + 10_000)
+  expect(requestCost({ cache_creation_input_tokens: 4000 })).toBe(5000) // no split given: the 5-minute price
+  expect(requestCost(null)).toBe(0)
+})
+
+test('the prompt to go on by hand points at the progress file, or at the transcript when there is none', async () => {
+  const named = continuePrompt('s-1', '/t/s-1.jsonl', '/w/PROGRESS.md').split('\n')
+  expect(named[1]).toBe("1. Read /w/PROGRESS.md: that session's own handoff (done, next, decisions, what did not work, open questions).")
+  expect(named[2]).toContain('The full transcript is /t/s-1.jsonl')
+  expect(continuePrompt('s-1', '/t/s-1.jsonl', undefined)).toContain('That session named no progress file')
 })
