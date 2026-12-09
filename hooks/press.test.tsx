@@ -149,7 +149,15 @@ function fakeEngine(on: Parameters<TestBody>[1]): Engine {
     return { value: undefined }
   })
   on('fs.exists', (_, e) => ({ value: files.has(e.path) }))
-  on('fs.read', (_, e) => ({ value: files.get(e.path) ?? '' }))
+  on('fs.read', (_, e) => {
+    const text = files.get(e.path) ?? ''
+    if (e.offset === undefined && e.length === undefined && text.length > 4 * 1024 * 1024) throw new Error('read refused: over 4 MiB')
+    return { value: e.offset === undefined && e.length === undefined ? text : text.slice(e.offset ?? 0, e.length === undefined ? undefined : (e.offset ?? 0) + e.length) }
+  })
+  on('fs.stat', (_, e) => {
+    if (!files.has(e.path)) throw new Error(`stat ${e.path} failed: ENOENT`)
+    return { value: { name: e.path.split('/').pop() ?? '', kind: 'file', size: (files.get(e.path) ?? '').length, mtimeMs: 0, isLink: false } }
+  })
   on('fs.write', async (_, e) => {
     if (failing.has(Files.key(e.path))) throw new Error('disk full')
     if (slowWrites.has(Files.key(e.path))) await new Promise(resolve => setTimeout(resolve, 50))
@@ -642,9 +650,8 @@ test('a save that would not fit comes at most three points early', async ($, on)
   expect(engine.toasts).toContain('Last call: 5-hour limit at 96% (early, so the save fits). Claude is held until you answer.')
 })
 
-test("points another session spends are left out of a point's cost: Last call comes at 98%, not at 97%", async ($, on) => {
-  const engine = fakeEngine(on)
-  fakeSteps(on)
+// Three moves only this session spends, then two another session shares: the shared ones must not set the cost.
+async function sharedMovesLeftOut($: Parameters<TestBody>[0], engine: Engine) {
   const otherSpends = () => {
     engine.clock.nowMs += 1000
     const row = JSON.stringify({ at: engine.clock.nowMs, sessionId: 'sess-other', limits: [] })
@@ -673,6 +680,20 @@ test("points another session spends are left out of a point's cost: Last call co
 
   expect(before).toEqual([])
   expect(engine.toasts).toContain('Last call: 5-hour limit at 98% (early, so the save fits). Claude is held until you answer.')
+}
+
+test("points another session spends are left out of a point's cost: Last call comes at 98%, not at 97%", async ($, on) => {
+  const engine = fakeEngine(on)
+  fakeSteps(on)
+  await sharedMovesLeftOut($, engine)
+})
+
+test('a usage.jsonl past the 4 MiB a whole read may take still shows the other session', async ($, on) => {
+  const engine = fakeEngine(on)
+  fakeSteps(on)
+  const old = `${JSON.stringify({ at: 0, sessionId: 'sess-old', limits: [], pad: 'x'.repeat(1000) })}\n`
+  engine.files.set(`${DIR}/usage.jsonl`, old.repeat(4300))
+  await sharedMovesLeftOut($, engine)
 })
 
 test('points another session moves far from the limit do not bring Last call early', async ($, on) => {

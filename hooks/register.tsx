@@ -64,6 +64,7 @@ const AGENT_REQUESTS_TO_STOP = 2
 const EARLY_POINTS_MAX = 3
 const RATE_CHANGES_KEPT = 4 // the cost of a point is read over the last three points the window moved
 const SOLO_POINTS_MIN = 2
+const USAGE_TAIL_BYTES = 64 * 1024 // about 280 readings: nearly two busy 5-hour windows (154 on 12-09)
 const RESUME_PROMPT = 'Go on.'
 // Goon resumes at the reset plus this; the cache must outlive both to make resuming here the cheap choice.
 const RESUME_AFTER_RESET_MS = 120_000
@@ -928,19 +929,23 @@ async function learnPointCost($: EngineInterface, limits: readonly SessionRateLi
   if (span.cost > 0 && !(await hasOtherSessionLogged($, seen.atMs))) soloSpans = [...soloSpans, span].slice(-(RATE_CHANGES_KEPT - 1))
 }
 
-// A session logs a reading each time its own moves, so one that spends shows up in usage.jsonl.
+// A session logs a reading each time its own moves, so one that spends shows up in usage.jsonl. Only the log's tail is
+// read: it grows for good, and a whole read is refused past 4 MiB. A span older than the tail counts as shared.
 async function hasOtherSessionLogged($: EngineInterface, sinceMs: number): Promise<boolean> {
-  const log = await $.fs.read(`${paths!.dir}/usage.jsonl`).catch(() => '')
-  for (const line of log.trimEnd().split('\n').reverse()) {
+  const path = `${paths!.dir}/usage.jsonl`
+  const size = (await $.fs.stat(path).catch(() => undefined))?.size ?? 0
+  const offset = Math.max(0, size - USAGE_TAIL_BYTES)
+  const tail = size > 0 ? await $.fs.read(path, { offset, length: USAGE_TAIL_BYTES }).catch(() => '') : ''
+  for (const line of tail.trimEnd().split('\n').reverse()) {
     try {
       const row = JSON.parse(line) as { at?: number; sessionId?: string }
       if (typeof row.at !== 'number' || row.at <= sinceMs) return false
       if (row.sessionId !== sessionId) return true
     } catch {
-      // a line cut by a concurrent append
+      // the line the tail cuts, or one cut by a concurrent append
     }
   }
-  return false
+  return offset > 0
 }
 
 // What a point costs, from the moves only this session spent (two points at least, as one is read a request late at
