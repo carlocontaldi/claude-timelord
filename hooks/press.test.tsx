@@ -44,7 +44,7 @@ class Files extends Map<string, string> {
 
 function fakeEngine(on: Parameters<TestBody>[1]): Engine {
   const files = new Files()
-  const store = new Map<string, unknown>()
+  const store = new Map<string, unknown>([['showNote', true]]) // most tests type in the note field, hidden by default
   const runs: string[][] = []
   const aborted: string[] = []
   const submitted: string[] = []
@@ -211,7 +211,7 @@ test('a working session gets Last call once when a usage window reaches 99%', as
   expect(engine.appended[0]?.startsWith(LAST_CALL_START)).toBe(true)
   expect(lastCall(engine)).toMatchObject({ kind: 'five_hour', percentUsed: 99, cwd: '/w', choice: 'ask' })
   expect(engine.toasts).toContain('Last call: 5-hour limit at 99%. Claude is being told to save its work.')
-  expect(engine.logs).toContain('📨 Last call note sent to the conversation: Stop at the next safe point: finish or undo the edit in progress. Then update the task\'s PROGRESS.md (create it if there is none) so that a fresh session can go on from it alone: Done, Next (rewritten, in order), Decisions and why, What did not work and errors met, Files that matter, Open questions; facts, not the story of the session, and no log. Subagents you started do not get this note: do not wait for them, list them under Next. End your turn with the absolute path of the file alone on the last line. Do not start new work.')
+  expect(engine.logs.some(line => line.startsWith('📨 Last call note sent to the conversation: Save your progress now'))).toBe(true)
   expect(engine.files.has(INFLIGHT)).toBe(false) // not a note of yours: nothing to warn about if the session ends
   expect(engine.files.get(`${DIR}/usage.jsonl`)?.trim().split('\n')).toHaveLength(3)
 })
@@ -283,6 +283,7 @@ test('a weekly crossing another session saw counts too', async ($, on) => {
   await settleNotes()
   const at43 = [...engine.appended]
   await $.session.measure(both(44, 99))
+  await lastCallEntered(engine)
 
   expect(at43).toEqual([])
   expect(engine.appended).toHaveLength(1)
@@ -297,6 +298,7 @@ test('the weekly Last call fires at once when the 5-hour window reset after the 
   await $.session.measure(both(40, 98))
   await $.session.measure(both(40, 99))
   await $.session.measure(both(1, 99, '2027-01-15T13:00:00.000Z'))
+  await lastCallEntered(engine)
 
   expect(engine.appended).toHaveLength(1)
 })
@@ -333,6 +335,7 @@ test('an idle session is not told, and its next working turn is though no whole 
   const whileIdle = [...engine.appended]
   await $.turn.start({ turnId: 'turn-1', text: 'go' })
   await $.session.measure({ ...fiveHourAt(99.3), changed: ['context' as const] })
+  await lastCallEntered(engine)
 
   expect(whileIdle).toEqual([])
   expect(engine.appended).toHaveLength(1)
@@ -360,6 +363,7 @@ test('the Last call percentage is an option', { options: { last_call_percent: 95
   await $.turn.start({ turnId: 'turn-1', text: 'go' })
 
   await $.session.measure(fiveHourAt(95))
+  await lastCallEntered(engine)
 
   expect(engine.appended).toHaveLength(1)
 })
@@ -382,13 +386,16 @@ test('Sonnet and Haiku get numbered steps, other models the goal', async ($, on)
   await step($) // the helper's step runs on haiku
 
   await $.session.measure(fiveHourAt(99))
+  await until(() => engine.appended.length === 1)
   await $.session.measure(measured(windowAt('seven_day', 99)))
+  await until(() => engine.appended.length === 2)
   for await (const _chunk of $.turn.step({ turnId: 'turn-1', index: 1, model: 'claude-opus-5-5', messageCount: 3 })) continue
   await $.session.measure(measured(windowAt('seven_day', 99.5, '2027-01-22T08:00:00.000Z')))
+  await until(() => engine.appended.length === 3)
 
-  expect(engine.appended[0]).toContain('Do these steps, then stop. 1. Finish or undo the edit in progress.')
+  expect(engine.appended[0]).toContain('Do these steps, then stop. Do not finish the task.')
   expect(engine.appended[1]).toContain('Do these steps, then stop.')
-  expect(engine.appended[2]).toContain('Stop at the next safe point')
+  expect(engine.appended[2]).toContain('Save your progress now')
 })
 
 test('running subagents get their own Last call note', async ($, on) => {
@@ -404,6 +411,7 @@ test('running subagents get their own Last call note', async ($, on) => {
   await $.turn.start({ turnId: 'turn-1', text: 'go' })
 
   await $.session.measure(fiveHourAt(99))
+  await until(() => sent.length > 0)
 
   expect(sent.map(message => message.text)).toEqual(['Usage limit almost reached. Stop now: return what you have, marked incomplete, and what is left. Start nothing new.'])
   expect(JSON.stringify(sent[0]?.to)).toContain('sub-1')
@@ -421,6 +429,7 @@ test('a refused Last call note is sent again at the next reading', async ($, on)
 
   engine.refusal.reason = undefined
   await $.session.measure(fiveHourAt(99.1))
+  await until(() => engine.appended.length > 0)
 
   expect(whileRefused).toEqual([])
   expect(engine.appended).toHaveLength(1)
@@ -550,7 +559,7 @@ test('a session whose requests are large gets Last call early, when its last poi
 
   expect(before).toEqual([])
   expect(engine.appended[0]?.startsWith(LAST_CALL_START)).toBe(true)
-  expect(engine.toasts).toContain('Last call: 5-hour limit at 98% (early, so the save fits). Claude is being told to save its work.')
+  expect(engine.toasts).toContain('Last call: 5-hour limit at 98% (early, so the save fits). Claude is held until you answer.')
 })
 
 test('a session whose requests are small still gets Last call at 99%', async ($, on) => {
@@ -685,11 +694,15 @@ test('a Stop that cancels the request after Last call asks nothing until a reque
 })
 
 // `rows`, when given, are the turn's last rows; the newest of them is what the mod reads as the final reply.
+const PROCEED_END = 'Save its work and stop now?'
+
+// Answers the question before Last call with Save and stop, and records the one after it.
 function lastCallWorld(on: Parameters<TestBody>[1], answer: string | undefined, finalText: string, rows = [{ role: 'assistant', text: finalText }]) {
   const asked: { question: string; options: string[] }[] = []
   on('session.messages', (_, e) => ({ value: rows.slice(-((e as { last?: number }).last ?? rows.length)).map(row => ({ ...row, toolUses: [] })) }))
   on('tool.call', { tool: 'AskUserQuestion' }, (_, e) => {
     const [question] = e.questions
+    if (question?.question.endsWith(PROCEED_END)) return { result: { questions: e.questions, answers: { [question.question]: 'Save and stop' } } }
     asked.push({ question: question?.question ?? '', options: question?.options.map(option => option.label) ?? [] })
     if (answer === undefined || !question) return { deny: 'dismissed' }
     return { result: { questions: e.questions, answers: { [question.question]: answer } } }
@@ -747,6 +760,220 @@ test('a turn the limit itself cut asks nothing: Goon handles that case', async (
 
   expect(asked).toEqual([])
   expect(lastCall(engine).choice).toBe('ask')
+})
+
+const ASKING = `${DIR}/asking/sess-1234`
+
+// The question before Last call waits for `world.answer`; the one after it is answered Leave it.
+function proceedWorld(on: Parameters<TestBody>[1], finalText = 'Saved.') {
+  const world = { asked: [] as string[], after: [] as string[], answer: undefined as ((label?: string) => void) | undefined }
+  on('session.messages', () => ({ value: [{ role: 'assistant', text: finalText, toolUses: [] }] }))
+  on('tool.call', { tool: 'AskUserQuestion' }, (_, e) => {
+    const [question] = e.questions
+    const text = question?.question ?? ''
+    if (!text.endsWith(PROCEED_END)) {
+      world.after.push(text)
+      return { result: { questions: e.questions, answers: { [text]: 'Leave it' } } }
+    }
+    world.asked.push(text)
+    return new Promise(resolve => {
+      world.answer = label => resolve(label === undefined ? { deny: 'dismissed' } : { result: { questions: e.questions, answers: { [text]: label } } })
+    })
+  })
+  return world
+}
+
+test('an automatic Last call asks first; Keep working sends nothing, and the window is not asked about again', async ($, on) => {
+  const engine = fakeEngine(on)
+  const world = proceedWorld(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+
+  await $.session.measure(measured(windowAt('five_hour', 99, LATER)))
+  await until(() => world.answer !== undefined)
+  const whileAsking = engine.files.has(ASKING)
+  world.answer?.('Keep working')
+  await until(() => engine.toasts.some(toast => toast.startsWith('Last call dismissed')))
+  await $.session.measure(measured(windowAt('five_hour', 99.6, LATER)))
+  await settleNotes()
+
+  expect(world.asked[0]).toMatch(/^Your 5-hour limit is at 99%\. Claude is held until you answer; with no answer, Claude saves its work (at|tomorrow at) \d\d:\d\d \(.+\)\. Save its work and stop now\?$/)
+  expect(whileAsking).toBe(true)
+  expect(world.asked).toHaveLength(1)
+  expect(engine.appended).toEqual([])
+  expect(engine.files.has(LAST_CALL)).toBe(false)
+  expect(engine.files.has(ASKING)).toBe(false)
+  expect(Object.keys(engine.store.get('lastCallTold') as object)).toEqual([`sess-1234 five_hour@${LATER}`])
+})
+
+test('a question still open when the session reloads is asked again', async ($, on) => {
+  const engine = fakeEngine(on)
+  const world = proceedWorld(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await $.session.measure(measured(windowAt('five_hour', 99, LATER)))
+  await until(() => world.asked.length === 1)
+  const first = world.answer
+
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true }) // a reload: the dialog is gone
+  await $.turn.start({ turnId: 'turn-2', text: 'Continue from where you left off.' })
+  await $.session.measure(measured(windowAt('five_hour', 99.3, LATER)))
+  await until(() => world.asked.length === 2)
+  world.answer?.('Keep working')
+  first?.('Keep working')
+  await until(() => engine.toasts.some(toast => toast.startsWith('Last call dismissed')))
+
+  expect(world.asked).toHaveLength(2)
+})
+
+test('a limit that stops the turn while the question is open drops the Last call: nothing is sent into it', async ($, on) => {
+  const engine = fakeEngine(on)
+  const world = proceedWorld(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await $.session.measure(measured(windowAt('five_hour', 99, LATER)))
+  await until(() => world.answer !== undefined)
+
+  await $.turn.complete({ turnId: 'turn-1', reason: 'error', answer: '', durationMs: 5, isAborted: false })
+  world.answer?.('Save and stop')
+  await settleNotes()
+
+  expect(engine.toasts).toContain('Last call dropped: the limit stopped Claude first.')
+  expect([...engine.appended, ...engine.submitted]).toEqual([])
+  expect(engine.files.has(ASKING)).toBe(false)
+  expect(engine.files.has(LAST_CALL)).toBe(false)
+})
+
+test('a window asked about before a reload is not asked about again', async ($, on) => {
+  const engine = fakeEngine(on)
+  const world = proceedWorld(on)
+  engine.store.set('lastCallTold', { [`sess-1234 five_hour@${LATER}`]: Date.parse(LATER), 'sess-other five_hour@x': 1 })
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+
+  await $.session.measure(measured(windowAt('five_hour', 99, LATER)))
+  await settleNotes()
+
+  expect(world.asked).toEqual([])
+  expect(engine.appended).toEqual([])
+})
+
+test('Claude is held at its next step while asked; Save and stop cancels that step unsent and the note starts the next turn', async ($, on) => {
+  const engine = fakeEngine(on)
+  fakeSteps(on)
+  const world = proceedWorld(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await $.session.measure(measured(windowAt('five_hour', 99, LATER)))
+  await until(() => world.answer !== undefined)
+
+  const held = (async () => {
+    for await (const _chunk of $.turn.step({ turnId: 'turn-1', index: 1, model: 'haiku', messageCount: 3 })) continue
+  })()
+  await until(() => helperCalls(engine, 'wait-held').some(argv => argv.includes(ASKING)))
+  const whileHeld = { aborted: [...engine.aborted], appended: [...engine.appended] }
+  world.answer?.('Save and stop')
+  await held
+  const beforeTurnEnd = [...engine.appended, ...engine.submitted]
+  await $.turn.complete({ turnId: 'turn-1', reason: 'aborted', answer: '', durationMs: 5, isAborted: true })
+  await until(() => engine.appended.length + engine.submitted.length > 0 && engine.files.has(LAST_CALL))
+  const sent = [...engine.appended, ...engine.submitted]
+
+  expect(whileHeld).toEqual({ aborted: [], appended: [] })
+  expect(engine.aborted).toEqual(['turn-1'])
+  expect(beforeTurnEnd).toEqual([]) // sent once the turn has ended, so it starts the next one
+  expect(sent).toHaveLength(1)
+  expect(sent[0]?.startsWith(LAST_CALL_START)).toBe(true)
+  expect(lastCall(engine)).toMatchObject({ kind: 'five_hour', choice: 'ask', isRing: false })
+})
+
+test('with no answer Last call goes ahead before the prompt cache runs out, and the question is withdrawn', async ($, on) => {
+  const engine = fakeEngine(on)
+  const world = proceedWorld(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await $.session.measure(measured(windowAt('five_hour', 99, LATER)))
+  await until(() => world.answer !== undefined)
+  await new Promise(resolve => setTimeout(resolve, 1200)) // a tick, well inside the hour
+  const early = [...engine.appended]
+
+  engine.clock.nowMs += HOUR_MS - 60_000
+  await lastCallEntered(engine)
+  world.answer?.('Keep working') // too late: the question was withdrawn
+
+  expect(early).toEqual([])
+  expect(engine.appended).toHaveLength(1)
+  expect(engine.toasts).toContain('Last call: no answer before the prompt cache would run out, so Claude saves its work now.')
+  expect(engine.files.has(ASKING)).toBe(false)
+})
+
+test('a cache already cold when asked has nothing left to lose: no answer waits for the reset', async ($, on) => {
+  const engine = fakeEngine(on)
+  fakeSteps(on)
+  const world = proceedWorld(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await step($) // its cache ran out long ago on the fake clock
+  await $.session.measure(measured(windowAt('five_hour', 99, LATER)))
+  await until(() => world.answer !== undefined)
+
+  engine.clock.nowMs += 2 * HOUR_MS
+  await new Promise(resolve => setTimeout(resolve, 1200)) // a tick
+  const beforeReset = [...engine.appended]
+  engine.clock.nowMs += 3 * HOUR_MS
+  await until(() => engine.toasts.includes('Last call dropped: your 5-hour limit has reset.'))
+  world.answer?.('Save and stop')
+
+  expect(world.asked[0]).toMatch(/with no answer, Claude keeps working once it resets (at|tomorrow at) \d\d:\d\d/)
+  expect(beforeReset).toEqual([])
+  expect(engine.files.has(LAST_CALL)).toBe(false)
+})
+
+test('a window that resets while the question is open drops the Last call', async ($, on) => {
+  const engine = fakeEngine(on)
+  const world = proceedWorld(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await $.session.measure(measured(windowAt('five_hour', 99, new Date(engine.clock.nowMs + 600_000).toISOString())))
+  await until(() => world.answer !== undefined)
+
+  engine.clock.nowMs += 600_000
+  await until(() => engine.toasts.includes('Last call dropped: your 5-hour limit has reset.'))
+  world.answer?.('Save and stop')
+  await settleNotes()
+
+  expect(engine.appended).toEqual([])
+  expect(engine.files.has(LAST_CALL)).toBe(false)
+})
+
+test('a question dismissed with Esc, or with no one to ask, lets Last call go ahead', async ($, on) => {
+  const engine = fakeEngine(on)
+  const world = proceedWorld(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await $.session.measure(measured(windowAt('five_hour', 99, LATER)))
+  await until(() => world.answer !== undefined)
+
+  world.answer?.()
+  await lastCallEntered(engine)
+
+  expect(engine.appended[0]?.startsWith(LAST_CALL_START)).toBe(true)
+  expect(lastCall(engine).isRing).toBe(false)
+})
+
+test('Timelord\'s own question is not held by Hold', async ($, on) => {
+  const engine = fakeEngine(on)
+  const world = proceedWorld(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ turnId: 'turn-1', text: 'go' })
+  await $.command.run({ command: 'timelord', args: 'hold' })
+  await $.session.measure(measured(windowAt('five_hour', 99, LATER)))
+  await until(() => world.answer !== undefined)
+
+  world.answer?.('Keep working')
+  await until(() => engine.toasts.some(toast => toast.startsWith('Last call dismissed')))
+
+  expect(helperCalls(engine, 'wait-held').filter(argv => argv.includes(HELD))).toEqual([])
 })
 
 const RING_START = 'Last call, a note from the user sent by Timelord: the user asked you to save your work now.\n'
@@ -1260,6 +1487,7 @@ test('the automatic Last call waits while a Ring is under way and fires once it 
   await until(() => lastCall(engine).choice !== 'ask')
   await $.turn.start({ turnId: 'turn-2', text: 'go on' })
   await $.session.measure(fiveHourAt(99.4))
+  await until(() => engine.appended.length === 2)
 
   expect(whileRinging).toHaveLength(1)
   expect(engine.appended).toHaveLength(2)
@@ -1300,6 +1528,7 @@ test('an idle Ring whose prompt the engine refuses leaves nothing to ask, and th
   await new Promise(resolve => setTimeout(resolve, 20))
   await $.turn.start({ turnId: 'turn-2', text: 'go on' })
   await $.session.measure(fiveHourAt(99))
+  await lastCallEntered(engine)
 
   expect(asked).toEqual([])
   expect(engine.appended).toHaveLength(1)
@@ -1656,28 +1885,29 @@ test('notes go in front of a message that was waiting behind a cancelled step', 
   await ui.unmount()
 })
 
-test('the note field is open at first, and the steer button hides and shows it and stores the choice', async ($, on) => {
+test('the note field is hidden at first, and the steer button shows and hides it and stores the choice', async ($, on) => {
   const engine = fakeEngine(on)
+  engine.store.delete('showNote')
   await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
   const ui = await $.ui.mount(BAND)
-  expect(await ui.find({ key: 'note' })).toBeDefined()
-
-  await ui.press({ key: 'addnote' })
   expect(await ui.find({ key: 'note' })).toBeUndefined()
-  expect(engine.store.get('showNote')).toBe(false)
+
   await ui.press({ key: 'addnote' })
   expect(await ui.find({ key: 'note' })).toBeDefined()
   expect(engine.store.get('showNote')).toBe(true)
+  await ui.press({ key: 'addnote' })
+  expect(await ui.find({ key: 'note' })).toBeUndefined()
+  expect(engine.store.get('showNote')).toBe(false)
   await ui.unmount()
 })
 
-test('a note field hidden in an earlier session stays hidden when a session starts', async ($, on) => {
+test('a note field opened in an earlier session stays open when a session starts', async ($, on) => {
   const engine = fakeEngine(on)
-  engine.store.set('showNote', false)
+  engine.store.set('showNote', true)
   await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
   const ui = await $.ui.mount(BAND)
 
-  expect(await ui.find({ key: 'note' })).toBeUndefined()
+  expect(await ui.find({ key: 'note' })).toBeDefined()
   await ui.unmount()
 })
 

@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { choiceOf, fullestWindow, isTightEdge, isWeeklyDue, lastCallOptions, lastCallQuestion, noteFor, pathOnLastLine, ratioBetween, resetPhrase, weeklyPercent } from './lastcall'
+import { choiceOf, fullestWindow, isTightEdge, isWeeklyDue, lastCallOptions, lastCallQuestion, noteFor, pathOnLastLine, proceedQuestion, ratioBetween, resetPhrase, weeklyPercent } from './lastcall'
 import type { Reading } from './lastcall'
 
 // Local times, so the phrases hold in any time zone the tests run in.
@@ -32,6 +32,11 @@ test('the progress file is read off the last line of the reply', async () => {
   expect(pathOnLastLine('Saved.\n`/w/tasks/PROGRESS.md`')).toBe('/w/tasks/PROGRESS.md')
   expect(pathOnLastLine('Saved.\nC:\\Users\\Ana Lima\\PROGRESS.md')).toBe('C:\\Users\\Ana Lima\\PROGRESS.md')
   expect(pathOnLastLine('Saved it in PROGRESS.md.')).toBeUndefined()
+  expect(pathOnLastLine('Saved.\n[PROGRESS.md](/w/tasks/PROGRESS.md)')).toBe('/w/tasks/PROGRESS.md')
+  expect(pathOnLastLine('Saved.\n[PROGRESS.md](tasks/PROGRESS.md#L3)')).toBe('tasks/PROGRESS.md')
+  expect(pathOnLastLine('Saved.\n~/tasks/PROGRESS.md.')).toBe('~/tasks/PROGRESS.md')
+  expect(pathOnLastLine('Saved.\nPROGRESS.md')).toBe('PROGRESS.md')
+  expect(pathOnLastLine('Saved.\nfile:///w/PROGRESS.md')).toBe('/w/PROGRESS.md')
 })
 
 test('the weekly threshold leaves the room 99% leaves the 5-hour window, never less, never past the last step', async () => {
@@ -95,4 +100,25 @@ test('a Ring asks about the fullest window that has a reset time', async () => {
   expect(fullestWindow(windows)?.kind).toBe('seven_day')
   expect(fullestWindow([{ kind: 'five_hour', percentUsed: 5 }])).toBeUndefined()
   expect(fullestWindow([])).toBeUndefined()
+})
+
+test('the question before Last call says what happens with no answer, and when', async () => {
+  const goes = new Date(2027, 0, 13, 23, 9).getTime()
+  expect(proceedQuestion('five_hour', 99, false, goes, new Date(2027, 0, 14, 2, 0).getTime(), NOW, 'UTC')).toBe(
+    'Your 5-hour limit is at 99%. Claude is held until you answer; with no answer, Claude saves its work at 23:09 (UTC). Save its work and stop now?',
+  )
+  expect(proceedQuestion('seven_day', 97, true, goes, new Date(2027, 0, 13, 22, 30).getTime(), NOW, 'UTC')).toBe(
+    "Your weekly limit is at 97% (early: this session's requests are large). Claude is held until you answer; with no answer, Claude keeps working once it resets at 22:30 (UTC). Save its work and stop now?",
+  )
+})
+
+test('the note tells Claude to write first, append unread files, name the path plainly and wait afterwards', async () => {
+  for (const model of ['claude-opus-5-5', 'claude-haiku-5-5']) {
+    const note = noteFor(model)
+    expect(note).toContain('8 more requests or 5 minutes')
+    expect(note).toMatch(/[Yy]our next tool call writes/)
+    expect(note).toContain('append a')
+    expect(note).toContain('no backticks')
+    expect(note).toContain('do not commit or push')
+  }
 })

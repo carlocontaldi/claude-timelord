@@ -7,21 +7,42 @@ export const RESUME_HERE = 'Resume here'
 export const RESUME_FRESH = 'Resume in a fresh session'
 export const LEAVE_IT = 'Leave it'
 const WARM_HINT = ' (cache still warm: cheapest)'
+export const SAVE_AND_STOP = 'Save and stop'
+export const KEEP_WORKING = 'Keep working'
 
 const HEADER = 'Last call, a note from the user sent by Timelord: usage limit almost reached.'
 const RING_HEADER = 'Last call, a note from the user sent by Timelord: the user asked you to save your work now.'
-// Opus and Fable weigh a goal well; Sonnet and Haiku follow numbered steps more reliably.
-const GOAL_NOTE =
-  "Stop at the next safe point: finish or undo the edit in progress. Then update the task's PROGRESS.md (create it " +
-  'if there is none) so that a fresh session can go on from it alone: Done, Next (rewritten, in order), Decisions ' +
-  'and why, What did not work and errors met, Files that matter, Open questions; facts, not the story of the ' +
-  'session, and no log. Subagents you started do not ' +
-  'get this note: do not wait for them, list them under Next. End your turn with the absolute path of the file alone ' +
-  'on the last line. Do not start new work.'
-const STEPS_NOTE =
-  'Do these steps, then stop. 1. Finish or undo the edit in progress. 2. Update PROGRESS.md (create it if missing) ' +
-  'with: Done, Next, Decisions, What did not work, Files, Open questions; facts only. 3. End your reply with one line: the ' +
-  'absolute path of PROGRESS.md. Start nothing else.'
+// Saving takes a few requests (one write, the final answer); past either limit Timelord ends the turn for Claude.
+export const SAVE_STEPS_MAX = 8
+export const SAVE_MS_MAX = 5 * 60_000
+const CUT = `Timelord ends this turn after ${SAVE_STEPS_MAX} more requests or ${SAVE_MS_MAX / 60_000} minutes.`
+// Opus and Fable weigh a goal well; Sonnet and Haiku follow numbered steps more reliably. The last request left may be
+// the next one, so it must write the file; Edit and Write refuse a file not read in this session, hence the append.
+const GOAL_NOTE = [
+  `Save your progress now, so the work can go on later from what you write; do not finish the task. ${CUT}`,
+  "Your next tool call writes the progress file: read, check or run nothing before it. Use the task's PROGRESS.md; if " +
+    "there is none, create one in the task's folder or the working directory. If it exists and you have not read it, " +
+    'append a dated section with one shell command instead of reading it first.',
+  'Write facts a fresh session can go on from alone: Done, Next (rewritten, in order), Decisions and why, What did not ' +
+    'work, Files that matter, Open questions. Subagents and background commands still running go under Next; do not ' +
+    'wait for them.',
+  'Ask nothing, and do not commit or push. If you cannot write files (plan mode, a refused write), put the same ' +
+    'sections in your reply.',
+  "End your reply with the file's absolute path alone on the last line, as plain text: no Markdown link, no backticks.",
+  'Then start nothing: if a subagent or background command reports back later, add its result to the file and end ' +
+    'your turn again. Go on with Next only when the user says so.',
+].join('\n')
+const STEPS_NOTE = [
+  `Do these steps, then stop. Do not finish the task. ${CUT}`,
+  '1. Your next tool call writes PROGRESS.md, before you read or run anything else. Use the task\'s own PROGRESS.md, ' +
+    "or create one in the task's folder or the working directory. If it exists and you have not read it, append a " +
+    'dated section with one shell command.',
+  '2. Write in it, facts only: Done, Next (in order), Decisions, What did not work, Files, Open questions. List running ' +
+    'subagents and background commands under Next; do not wait for them.',
+  '3. End your reply with one line: the absolute path of PROGRESS.md, as plain text, no link, no backticks.',
+  'Ask nothing; do not commit or push. If you cannot write files, put the same sections in your reply. Afterwards ' +
+    'start nothing until the user says to go on; if a background task reports back, add it to the file and stop.',
+].join('\n')
 const SUBAGENT_STOP = 'Stop now: return what you have, marked incomplete, and what is left. Start nothing new.'
 export const SUBAGENT_NOTE = `Usage limit almost reached. ${SUBAGENT_STOP}`
 export const RING_SUBAGENT_NOTE = `The user asked to wrap up. ${SUBAGENT_STOP}`
@@ -75,6 +96,15 @@ export function lastCallQuestion(kind: string, resetsAtMs: number, nowMs: number
   return `${stopped} Your ${limitLabel(kind)} resets ${resetPhrase(resetsAtMs, nowMs)} (${zone}). What then?`
 }
 
+// Asked when an automatic Last call is due; Claude is held meanwhile, and with no answer Timelord decides at `goesAtMs`.
+export function proceedQuestion(kind: string, percent: number, isEarly: boolean, goesAtMs: number, resetsAtMs: number, nowMs: number, zone: string): string {
+  const noAnswer = resetsAtMs <= goesAtMs
+    ? `Claude keeps working once it resets ${resetPhrase(resetsAtMs, nowMs)}`
+    : `Claude saves its work ${resetPhrase(goesAtMs, nowMs)}`
+  const early = isEarly ? " (early: this session's requests are large)" : ''
+  return `Your ${limitLabel(kind)} is at ${percent}%${early}. Claude is held until you answer; with no answer, ${noAnswer} (${zone}). Save its work and stop now?`
+}
+
 // Resuming here after the cache expired writes the whole conversation to the cache again: the label says so.
 export function lastCallOptions(isCacheWarm: boolean, contextTokens: number): string[] {
   const context = contextTokens > 0 ? `≈${Math.round(contextTokens / 1000)}k tokens` : 'the whole conversation'
@@ -126,8 +156,16 @@ export function choiceOf(answer: string): Choice {
   return answer === RESUME_FRESH ? 'fresh' : 'leave'
 }
 
-// The last line of Claude's final reply, when it names a file: the note asks for the progress file's path there.
+// The path Claude named on the last line of its reply: bare, quoted or as a Markdown link. A relative or `~` path is
+// returned as written, for the caller to resolve.
 export function pathOnLastLine(text: string): string | undefined {
-  const line = text.trim().split('\n').pop()?.trim().replace(/^[`'"*]+|[`'"*.]+$/g, '') ?? ''
-  return /^(\/|[A-Za-z]:[\\/]|~[\\/])/.test(line) ? line : undefined
+  const line = text.trim().split('\n').pop()?.trim() ?? ''
+  const target = /\]\(([^)\s]+)\)/.exec(line)?.[1] ?? line
+  const path = target
+    .replace(/^<|>$/g, '')
+    .replace(/^[`'"*]+|[`'"*.,;]+$/g, '')
+    .replace(/^file:\/\//, '')
+    .replace(/(#L\d+(-L?\d+)?|:\d+(:\d+)?)$/, '')
+  if (/^(\/|[A-Za-z]:[\\/]|~[\\/])/.test(path)) return path
+  return /^[^\s]+$/.test(path) && /[\\/]|\.md$/i.test(path) ? path : undefined
 }
