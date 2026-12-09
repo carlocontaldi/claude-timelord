@@ -20,8 +20,8 @@ It also lets you steer Claude. A note you add while Claude works reaches it at i
 paused reaches it when it resumes, so you can frame your request better without ending the turn. Esc, Claude Code's own
 interrupt, is blunt by comparison: it ends the turn, kills running tools, and resuming costs one more request.
 
-Near a usage limit it makes a Last call: a working session saves its progress and stops, and Timelord asks what to do at
-the reset. `/timelord ring` 🔔 rings for it whenever you like.
+Near a usage limit it offers a Last call: once you agree, a working session saves its progress and stops, and Timelord
+asks what to do at the reset. `/timelord ring` 🔔 rings for it whenever you like.
 
 <p align="center">
   <img src="assets/timelord-banner.png" alt="" width="1280"><br>
@@ -108,8 +108,8 @@ Both choices start hidden and are kept between sessions.
 
 ### Steer notes
 
-In every state, a box under the band's buttons takes a note that Claude reads mid-run. It is shown at first, and `📨`
-hides it and shows it again; the choice is kept between sessions. Enter sends the note, and the box stays for the next
+In every state, a box under the band's buttons takes a note that Claude reads mid-run. It is hidden at first, and `📨`
+shows it and hides it again; the choice is kept between sessions. Enter sends the note, and the box stays for the next
 one. In the terminal, showing the box with `📨`, or with `B` while the band is focused, puts the cursor in it, and the
 box grows a row for each line the text wraps. In the VS Code panel, click the box to type; it is a one-line box, so a
 note longer than the box shows again, wrapped and dim, above it.
@@ -209,8 +209,20 @@ echo '{"last_call_percent": "95"}' | claude plugin configure timelord@claude-tim
 ## Last call
 
 When the 5-hour usage limit window reaches 99% (earlier for a big session, see below; option *Last call at (%)*,
-`last_call_percent`; 0 turns it off), Timelord tells a session that is working to stop at a safe point and save its
-progress.
+`last_call_percent`; 0 turns it off), Timelord asks whether a session that is working should save its progress and
+stop.
+
+- **The question.** "Your 5-hour limit is at 99%. Claude is held until you answer; with no answer, Claude saves its work
+  at 21:30 (UTC). Save its work and stop now?", with *Save and stop* and *Keep working*. Meanwhile Timelord holds
+  Claude, its subagents too, before their next request, which costs nothing.
+- **Save and stop.** The request Claude was held at is cancelled unsent, and the note starts the next turn, so the
+  last requests left go to the save.
+- **Keep working.** Nothing is sent; Claude works on until the limit stops it, and Goon resumes it as after any limit.
+  This window is not asked about again, also after the session is reloaded.
+- **No answer.** Last call goes ahead a minute before the first prompt cache would run out (an hour on a subscription),
+  so waiting never makes resuming cost more; a cache that was already cold when asked (a long tool) has nothing left
+  to lose, so then the question waits for the reset. If the window resets first, the question is dropped. Esc on the question,
+  a `claude -p` run with no one to ask, or a Goon headless run (Goon declines it), goes ahead at once.
 
 - **Weekly window.** It fires where it leaves the same room in tokens, 1% of a 5-hour window. The readings are whole
   percents, so the 5-hour window serves as the finer meter: once the weekly reading turns 99, Timelord waits the 5-hour
@@ -223,16 +235,19 @@ progress.
   since.
 - **Cost.** It costs no request: Claude Code reads the usage percentage from the headers of the responses the session
   gets anyway, and Timelord checks it whenever Claude Code reports it and before each of Claude's requests.
-- **Who is told.** A session that is idle is not told. Each window is told once per session.
+- **Who is told.** A session that is idle is not told. Each window is asked about once per session.
 - **Big sessions.** Readings round down, so a reading of R leaves at least 100 - R - 1 points. Timelord counts this
   session's requests each time the reading moves, over the last three points. When (100 - R - 1) times the requests per
   point is below 6, a save would not fit, so Last call fires at R, at most 4 points before the set percentage, and the
   toast says "early". Example (one session on 12-03, not a measurement): requests of about 500k tokens used about 5
   requests a point, so it would fire at 98%.
-- **The note** goes to the main conversation as a Steer note does in Play, worded for the model: Opus and Fable get the
-  goal (update the task's PROGRESS.md with Done, Next, Decisions, what did not work, files and open questions, then end
-  with its path on the last line), Sonnet and Haiku the same as numbered steps. Subagents that are running get a short
-  note of their own: return what you have and stop.
+- **The note** goes to the main conversation in your name, worded for the model: Opus and Fable get the goal, Sonnet and
+  Haiku the same as numbered steps. The next tool call writes the task's PROGRESS.md (Done, Next, Decisions, what did
+  not work, files, open questions), appending with one shell command to a file not read in this session, since the
+  next request may be the last one. Claude does not finish the task, asks nothing, does not commit or push, ends with
+  the file's absolute path as plain text on the last line (a Markdown link is read too), and starts nothing until told
+  to go on, also when a subagent or a background command reports back. Subagents that are running get a short note of
+  their own: return what you have and stop.
 - **Claude must stop.** From the first request that carries the note, Claude gets 8 requests or 5 minutes of Play to
   save. Past either, Timelord cancels its next request unsent, as the first Stop does, but it stays on Play and sends no
   "Go on.": the question follows. The cancelled request costs nothing.
@@ -264,7 +279,7 @@ Ring calls Last call now, without waiting for a limit: Claude gets the note, sav
 question, and the same file is written. Press the bell `🔔` twice within five seconds, or run `/timelord ring` or
 `timelordctl ring <id>` (the command and `timelordctl` need no second press).
 
-- The note says you asked for it, not that a limit is near.
+- You are not asked first, since you rang. The note says you asked for it, not that a limit is near.
 - It asks about the window closest to its limit that has a reset time. With no usage reading (an API-key login) Claude
   only saves, and nothing is asked.
 - An idle session gets the note as a new prompt.

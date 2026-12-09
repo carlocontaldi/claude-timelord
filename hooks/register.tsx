@@ -8,14 +8,17 @@ import {
   FREEZE_MIN_S, RAISED_STREAM_STALL_SAFE_S, STREAM_STALL_SAFE_S, costText, formatLeft, freeWindow, freezeWindowS, NOTE_MAX_ROWS, noteRowsFor, noteRowChars, noteShares,
 } from './window' // fmt: skip
 import {
-  LAST_CALL_PERCENT_DEFAULT, LEAVE_IT, RING_SUBAGENT_NOTE, SUBAGENT_NOTE, choiceOf, fullestWindow, isSameWindows, isTightEdge, isWeeklyDue, lastCallOptions, lastCallQuestion, limitLabel, noteFor, pathOnLastLine, ratioBetween, weeklyPercent, zoneName,
+  KEEP_WORKING, LAST_CALL_PERCENT_DEFAULT, LEAVE_IT, RING_SUBAGENT_NOTE, SAVE_AND_STOP, SAVE_MS_MAX, SAVE_STEPS_MAX, SUBAGENT_NOTE, choiceOf, fullestWindow, isSameWindows, isTightEdge, isWeeklyDue, lastCallOptions, lastCallQuestion, limitLabel, noteFor, pathOnLastLine, proceedQuestion, ratioBetween, weeklyPercent, zoneName,
 } from './lastcall' // fmt: skip
 import type { Choice, Reading } from './lastcall'
 
 type LastCall = {
   sessionId: string; cwd: string; transcriptPath: string; kind: string; percentUsed: number; resetsAt: string; notedAt: number
-  model: string; choice: Choice | 'ask'; answeredAt?: number; isCacheWarm?: boolean; progressPath?: string
+  model: string; choice: Choice | 'ask'; answeredAt?: number; isCacheWarm?: boolean; progressPath?: string; isRing: boolean
 }
+// An automatic Last call waits for this answer; `decision` is set once, by the person, the clock or the reset.
+type ProceedAsk = { near: SessionRateLimit; key: string; question: string; isFromStep: boolean; askedAtMs: number; isCacheCold: boolean; decision?: Decision; withdraw?: () => void }
+type Decision = 'go' | 'keep' | 'reset' | 'limit'
 
 const view = atom({ plugin: 'timelord', key: 'view' } as const, null)
 
@@ -45,9 +48,9 @@ const INFO_KEY = 'showInfo'
 const HANDOVER_WAIT_MS = 1000
 // A step that Play resumed claims its own notes within this; after it, the tick sends what nobody claimed.
 const PLAY_SETTLE_MS = 2000
-// Saving takes a few requests (read, write, final answer); past either limit the turn is ended for Claude.
-const SAVE_STEPS_MAX = 8
-const SAVE_MS_MAX = 5 * 60_000
+// With no answer to the Last call question, it goes ahead this long before the first prompt cache would run out.
+const PROCEED_MARGIN_MS = 60_000
+const TOLD_KEY = 'lastCallTold' // the windows each session was asked about, kept across a reload
 // A Ring with no turn to carry its note is asked, or dropped, after this.
 const RING_IDLE_MAX_MS = 60_000
 const RING_CUT_TEXT = 'Ring: Claude stops at its next step, and the question follows.'
@@ -84,7 +87,7 @@ const TOO_LITTLE_TO_FREEZE = 'too little free window is left to freeze safely.'
 const STOPPED_TOOL = 'Not run: the user stopped the turn before this tool started. Run it again if it is still needed.'
 const STOP_NOW_TEXT = 'the reply being written is cut, running commands move to the background, and resuming costs one more request.'
 
-type Paths = { dir: string; state: string; control: string; held: string; notes: string; inflight: string; helper: string }
+type Paths = { dir: string; state: string; control: string; held: string; asking: string; notes: string; inflight: string; helper: string }
 type Origin = 'band' | 'remote' | 'esc' | 'prompt' | 'auto-thaw'
 type NoteOutcome = 'prompt' | 'live' | 'queued' | 'refused'
 
@@ -130,6 +133,8 @@ let mainRequests = 0
 let fiveHourSeen: { percent: number; resetsAt: string } | undefined
 let fiveHourChanges: { percent: number; requests: number }[] = [] // main requests sent when the reading moved
 let lastCallNote = '' // the Last call note last sent, to find it among the turn's rows
+let proceedAsk: ProceedAsk | undefined
+let isMainAtStep = false // the main step hook runs and its request is not sent yet
 type Ratio = { k: number; span: number; week: string } // 5-hour points per weekly point (a lower bound), over `span`
 let ratio: Ratio | undefined
 let lastReading: Reading | undefined
@@ -150,7 +155,7 @@ let isTicking = false
 let showInfo = false
 let showKeys = false
 let bandRequestId = ''
-let isNoteOpen = true
+let isNoteOpen = false
 let isPendingOpen = false
 let noteRows = 1
 let noteDraft = ''
@@ -165,6 +170,8 @@ const deferredPrompts: { text: string; isUserWords: boolean }[] = []
 type DeferredSend = { text: string; isRequeued: boolean; dispatch: () => void }
 const deferredSends: DeferredSend[] = [] // notes for the running turn that a hook holds back until the tick
 const ownPrompts = new Set<string>()
+const ownQuestions = new Set<string>() // Timelord's own dialogs: no hold keeps them from the person
+let homeDir = ''
 let activeHolds = 0
 let notesLock: Promise<unknown> = Promise.resolve()
 let inflightLock: Promise<unknown> = Promise.resolve()
@@ -497,9 +504,19 @@ async function onRateLimits($: EngineInterface, limits: readonly SessionRateLimi
   if (hasMoved) await helper($, ['append', `${paths.dir}/usage.jsonl`, '--', JSON.stringify({ at: await $.clock.now(), sessionId, limits })])
 }
 
+// Timelord's own question is never held; the one before Last call is withdrawn when the clock answers it.
+function askOwn<E extends { questions: readonly { question: string }[] }, R>(e: E, next: (e: E) => Promise<R>): Promise<R> {
+  const asked = proceedAsk
+  if (!asked || asked.question !== e.questions[0]?.question || asked.decision) return next(e)
+  const withdrawn = new Promise<R>(resolve => {
+    asked.withdraw = () => resolve({ deny: 'No answer: Last call went ahead.' } as R)
+  })
+  return Promise.race([next(e), withdrawn])
+}
+
 // Near a usage limit, any window, a working session is told to save and stop, once per window.
 async function sendLastCall($: EngineInterface, limits: readonly SessionRateLimit[], isInStepHook = false): Promise<void> {
-  if (ringState === 'pending') return // the Ring's own call is under way
+  if (ringState === 'pending' || proceedAsk) return // the Ring's own call, or the question, is under way
   const isNew = (window: SessionRateLimit) => window.resetsAt !== undefined && !lastCallWindows.has(`${window.kind}@${window.resetsAt}`)
   const isWeeklyDueNow = await isWeeklyNear($, limits)
   const isDue = (window: SessionRateLimit) =>
@@ -507,10 +524,113 @@ async function sendLastCall($: EngineInterface, limits: readonly SessionRateLimi
   const near = limits.find(window => isDue(window) && isNew(window))
   if (!near?.resetsAt) return
   const key = `${near.kind}@${near.resetsAt}`
+  if (proceedAsk) return // a measure and a step that both got here: one question at a time
   lastCallWindows.add(key) // before the await, so a measure and a step cannot both send it
-  const early = near.percentUsed < lastCallPercent ? ' (early, so the save fits)' : ''
-  $.ui.toast(`Last call: ${limitLabel(near.kind)} at ${near.percentUsed}%${early}. Claude is being told to save its work.`)
-  await deliverLastCall($, near, false, async () => void lastCallWindows.delete(key), isInStepHook) // refused: tried again at the next reading
+  const asked: ProceedAsk = { near, key, question: '', isFromStep: isInStepHook, askedAtMs: 0, isCacheCold: false }
+  proceedAsk = asked
+  await askToProceed($, asked)
+}
+
+// A reset makes the question moot; past the deadline (none while a request still streams) Last call goes ahead.
+async function proceedByClock($: EngineInterface, nowMs: number): Promise<void> {
+  const asked = proceedAsk!
+  if (!asked.question) return // still being asked
+  if (nowMs >= Date.parse(asked.near.resetsAt!)) return decideProceed($, 'reset', true)
+  if (asked.isCacheCold || openStreams > 0 || nowMs < proceedDeadlineMs(nowMs, asked.askedAtMs)) return
+  $.ui.toast('Last call: no answer before the prompt cache would run out, so Claude saves its work now.')
+  await decideProceed($, 'go', true)
+}
+
+// Claude is held at its next step, every loop's, while the person decides; the tick decides when no one does. A cache
+// already cold when asked has nothing left to lose, so then the question waits for the reset.
+async function askToProceed($: EngineInterface, asked: ProceedAsk): Promise<void> {
+  const { near } = asked
+  const nowMs = await $.clock.now()
+  const deadlineMs = proceedDeadlineMs(nowMs, nowMs)
+  const isEarly = near.percentUsed < lastCallPercent
+  asked.isCacheCold = deadlineMs <= nowMs
+  asked.askedAtMs = nowMs
+  const question = proceedQuestion(near.kind, near.percentUsed, isEarly, asked.isCacheCold ? Infinity : deadlineMs, Date.parse(near.resetsAt!), nowMs, zoneName())
+  asked.question = question
+  ownQuestions.add(question)
+  await $.fs.write(paths!.asking, String(nowMs))
+  $.ui.toast(`Last call: ${limitLabel(near.kind)} at ${near.percentUsed}%${isEarly ? ' (early, so the save fits)' : ''}. Claude is held until you answer.`)
+  void $.ui
+    .ask(question, { options: [SAVE_AND_STOP, KEEP_WORKING], header: 'Last call' })
+    .then(
+      answer => decideProceed($, answer === KEEP_WORKING ? 'keep' : 'go', true),
+      () => decideProceed($, 'go', false), // dismissed with Esc, or no one to ask (`claude -p`): go ahead
+    )
+    .catch(err => $.ui.log(`timelord: ${err}`, { to: 'debug' }))
+}
+
+// No answer: just before the first prompt cache runs out, so going ahead costs nothing more than it would have.
+function proceedDeadlineMs(nowMs: number, askedAtMs: number): number {
+  return (clock(nowMs).lastRequestEndedAtMs ?? askedAtMs) + cacheTtlS * 1000 - PROCEED_MARGIN_MS
+}
+
+// An answer, or the clock, ends the held main step unsent and the note starts the next turn. With no dialog to answer
+// (`claude -p`) no turn may follow, so the note joins the running one.
+// Only an answer is remembered across a reload: a question still open then is asked again.
+async function decideProceed($: EngineInterface, decision: Decision, isDecided: boolean): Promise<void> {
+  const asked = proceedAsk
+  if (!asked || asked.decision) return
+  asked.decision = decision
+  const isHeldAtStep = isMainAtStep // read before the held step can wake and clear it
+  asked.withdraw?.()
+  await helper($, ['rm', paths!.asking])
+  if (decision === 'go' || decision === 'keep') await storeTold($, asked.key, true)
+  if (decision === 'go' && isDecided && isHeldAtStep) return
+  proceedAsk = undefined
+  if (decision === 'go') return goAhead($, asked.near, asked.key, asked.isFromStep)
+  const label = limitLabel(asked.near.kind)
+  const said = { keep: `Last call dismissed: Claude keeps working until the ${label} stops it.`, reset: `Last call dropped: your ${label} has reset.`, limit: 'Last call dropped: the limit stopped Claude first.' }
+  $.ui.toast(said[decision])
+  await refresh($)
+}
+
+// A step hook's own submit the engine refuses: asked from one, a note for the running turn waits for the tick.
+async function goAhead($: EngineInterface, near: SessionRateLimit, key: string, isFromStep: boolean): Promise<void> {
+  $.ui.toast(`Last call: ${limitLabel(near.kind)} at ${near.percentUsed}%. Claude is being told to save its work.`)
+  const onRefused = async () => {
+    lastCallWindows.delete(key) // tried again at the next reading
+    await storeTold($, key, false)
+  }
+  await deliverLastCall($, near, false, onRefused, isFromStep)
+}
+
+// The main step Claude was held at is cancelled unsent, so the note is the first thing the next turn reads.
+async function holdForProceed($: EngineInterface, e: { turnId: string; index: number; agentId?: string }, signal: AbortSignal) {
+  const isMain = e.agentId === undefined
+  try {
+    if (proceedAsk && !proceedAsk.decision && (await $.fs.exists(paths!.asking))) {
+      if (isMain) $.ui.log('Last call: Claude is held until you answer')
+      while (!signal.aborted && (await $.fs.exists(paths!.asking))) {
+        const sliceStartedAt = await $.clock.now()
+        const waited = await helper($, ['wait-held', '--path', paths!.asking, '--seconds', String(WAIT_SLICE_S)], WAIT_TIMEOUT_MS)
+        if (waited.exitCode !== 0 && (await $.clock.now()) - sliceStartedAt < FAILED_AT_ONCE_MS) break
+      }
+    }
+    if (!isMain || signal.aborted || proceedAsk?.decision !== 'go') return undefined
+    void $.turn.abort({ turnId: e.turnId }).catch(err => $.ui.log(`timelord: ${err}`, { to: 'debug' }))
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn' as const, usage: null }
+  } finally {
+    if (isMain) isMainAtStep = false
+  }
+}
+
+// What a reload must not forget: a window already asked about is not asked about again.
+async function storeTold($: EngineInterface, key: string, isTold: boolean): Promise<void> {
+  const nowMs = await $.clock.now()
+  const told = Object.entries(asTold(await $.store.get(TOLD_KEY))).filter(([, resetMs]) => resetMs > nowMs)
+  const others = told.filter(([entry]) => entry !== `${sessionId} ${key}`)
+  const resetMs = Date.parse(key.slice(key.indexOf('@') + 1))
+  await $.store.set(TOLD_KEY, Object.fromEntries(isTold ? [...others, [`${sessionId} ${key}`, resetMs]] : others))
+}
+
+function asTold(value: unknown): Record<string, number> {
+  if (typeof value !== 'object' || value === null) return {}
+  return Object.fromEntries(Object.entries(value).filter((entry): entry is [string, number] => typeof entry[1] === 'number'))
 }
 
 // The bell, `/timelord ring` and `timelordctl ring`. Idle: two presses ring Last call now, or reserve it outside Play.
@@ -525,7 +645,7 @@ async function pressRing($: EngineInterface, isConfirmed: boolean): Promise<stri
   if (ringState === 'asking') return 'The question is already open.'
   if (ringState === 'continuing') return cancelContinuation($)
   if (ringState === 'saved') return askAgain($)
-  if (lastCallToAsk || isLastCallUnentered) return 'A Last call is already under way.'
+  if (lastCallToAsk || isLastCallUnentered || proceedAsk) return 'A Last call is already under way.'
   const nowMs = await $.clock.now()
   if (!isConfirmed && nowMs >= ringArmedUntilMs) {
     ringArmedUntilMs = nowMs + CONFIRM_MS
@@ -693,7 +813,7 @@ async function deliverLastCall($: EngineInterface, near: SessionRateLimit | unde
     isLastCallRead = false
     saveSteps = 0
     if (!near?.resetsAt) return
-    lastCallToAsk = { sessionId, cwd, transcriptPath, kind: near.kind, percentUsed: near.percentUsed, resetsAt: near.resetsAt, notedAt: Date.now(), model: mainModel ?? '', choice: 'ask' }
+    lastCallToAsk = { sessionId, cwd, transcriptPath, kind: near.kind, percentUsed: near.percentUsed, resetsAt: near.resetsAt, notedAt: Date.now(), model: mainModel ?? '', choice: 'ask', isRing }
     await writeLastCall($, lastCallToAsk)
   }
   if (isIdle) {
@@ -818,16 +938,23 @@ async function writeLastCall($: EngineInterface, marker: LastCall): Promise<void
   await $.fs.write(`${lastCallDir}/${marker.sessionId}.json`, JSON.stringify(marker))
 }
 
+// A path as Claude wrote it, made absolute: `~` is the home folder, a relative path is the session's folder.
+function resolvePath(path: string | undefined, base: string): string | undefined {
+  if (path === undefined || /^(\/|[A-Za-z]:[\\/])/.test(path)) return path
+  return /^~[\\/]/.test(path) ? `${homeDir}${path.slice(1)}` : `${base}/${path.replace(/^\.[\\/]/, '')}`
+}
+
 // Asked once the main turn has ended; Goon reads the answer. Dismissed, or no one to ask: Leave it.
 async function askLastCall($: EngineInterface, marker: LastCall, isRing = false): Promise<void> {
   const resetsAtMs = Date.parse(marker.resetsAt)
   const reply = await $.session.messages({ last: 1 }).catch(() => [])
   const said = Array.isArray(reply) ? (reply[0]?.text ?? '') : ''
-  const named = pathOnLastLine(said)
+  const named = resolvePath(pathOnLastLine(said), marker.cwd)
   const progressPath = named && (await $.fs.exists(named)) ? named : undefined
   const lastEndMs = lastRequestEndByLoop.get('main') ?? Date.now()
   const isCacheWarm = resetsAtMs + RESUME_AFTER_RESET_MS < lastEndMs + cacheTtlS * 1000
   const question = lastCallQuestion(marker.kind, resetsAtMs, Date.now(), zoneName(), progressPath !== undefined)
+  ownQuestions.add(question)
   const answer = await $.ui.ask(question, { options: lastCallOptions(isCacheWarm, contextTokens), header: 'Last call' }).catch(() => LEAVE_IT)
   const answered: LastCall = { ...marker, choice: choiceOf(answer), answeredAt: Date.now(), isCacheWarm, ...(progressPath ? { progressPath } : {}) }
   await writeLastCall($, answered)
@@ -1095,6 +1222,7 @@ async function tick($: EngineInterface): Promise<void> {
       $.ui.toast(await endPendingNow($))
     }
     await ringReserved($, nowMs)
+    if (proceedAsk && !proceedAsk.decision) await proceedByClock($, nowMs)
     // A running tick means the session is not frozen: a Freeze past its thaw time lost its helper.
     if (flag === 'freeze' && thawAtMs !== null && (await $.clock.now()) > thawAtMs + FREEZE_GRACE_MS) {
       await setFlag($, 'hold', 'auto-thaw')
@@ -1167,6 +1295,7 @@ async function runDeferring($: EngineInterface, args: string): Promise<string> {
 async function setUp($: EngineInterface, sessionCwd: string, isTerminal: boolean): Promise<void> {
   const env = await $.process.hookEnv()
   const home = (await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME')) // Windows Python reads USERPROFILE
+  homeDir = home ?? ''
   const dir = (await $.env.get('TIMELORD_DIR')) ?? `${home}/.claude/timelord`
   sessionId = env.CLAUDE_CODE_SESSION_ID ?? ''
   pid = Number(env.CLAUDE_PID)
@@ -1174,7 +1303,7 @@ async function setUp($: EngineInterface, sessionCwd: string, isTerminal: boolean
   isLogStored = isTerminal
   paths = {
     dir, state: `${dir}/sessions/${sessionId}.json`, control: `${dir}/control/${sessionId}.json`,
-    held: `${dir}/held/${sessionId}`, notes: `${dir}/notes/${sessionId}.txt`, inflight: `${dir}/inflight/${sessionId}.json`,
+    held: `${dir}/held/${sessionId}`, asking: `${dir}/asking/${sessionId}`, notes: `${dir}/notes/${sessionId}.txt`, inflight: `${dir}/inflight/${sessionId}.json`,
     helper: `${$.plugin.root}/bin/timelordctl.py`,
   } // fmt: skip
   if (Number(await $.env.get('CLAUDE_STREAM_IDLE_TIMEOUT_MS')) >= 1_800_000) streamSafeS = RAISED_STREAM_STALL_SAFE_S
@@ -1183,6 +1312,12 @@ async function setUp($: EngineInterface, sessionCwd: string, isTerminal: boolean
   const lastCallAt = Number(lastCallOption ?? (await $.env.get('TIMELORD_LAST_CALL_PERCENT')) ?? LAST_CALL_PERCENT_DEFAULT)
   lastCallPercent = Number.isFinite(lastCallAt) && lastCallAt > 0 && lastCallAt <= 100 ? lastCallAt : Infinity // else off
   lastCallWindows.clear()
+  for (const entry of Object.keys(asTold(await $.store.get(TOLD_KEY)))) {
+    if (entry.startsWith(`${sessionId} `)) lastCallWindows.add(entry.slice(sessionId.length + 1))
+  }
+  proceedAsk = undefined
+  isMainAtStep = false
+  ownQuestions.clear()
   lastCallToAsk = undefined
   isLastCallRead = false
   isLastCallCut = false
@@ -1218,7 +1353,7 @@ async function setUp($: EngineInterface, sessionCwd: string, isTerminal: boolean
   queuedNotes = []
   showInfo = (await $.store.get(INFO_KEY)) === true
   showKeys = (await $.store.get(KEYS_KEY)) === true
-  isNoteOpen = (await $.store.get(NOTE_OPEN_KEY)) !== false // shown until the person first hides it
+  isNoteOpen = (await $.store.get(NOTE_OPEN_KEY)) === true // hidden until the person first opens it
   problem = null
   const found = await findPython($)
   python = found ?? PYTHONS[0]!
@@ -1227,7 +1362,7 @@ async function setUp($: EngineInterface, sessionCwd: string, isTerminal: boolean
   await reportUncarriedNotes($)
   await helper($, ['resume-tools', '--session', sessionId]) // a reload or crash in Pause left nothing to thaw them
   if (await $.fs.exists(paths.control)) lastControlSeq = (await readControl($))?.seq ?? ''
-  await setHeld($, false)
+  await helper($, ['rm', paths.held, paths.asking]) // nothing holds at start; a question open at a reload is gone
   flagSinceMs = await $.clock.now()
   await refresh($)
   ticker = $.clock.every(TICK_MS, () => void tick($))
@@ -1269,7 +1404,7 @@ export const register: Register = (on, options) => {
         await thawTools($)
       }
       for (const send of deferredSends.splice(0)) if (send.isRequeued) await keepQueued($, send.text)
-      await helper($, ['rm', paths.state, paths.held], 2000)
+      await helper($, ['rm', paths.state, paths.held, paths.asking], 2000)
       paths = undefined
     }
     return next(e)
@@ -1316,6 +1451,16 @@ export const register: Register = (on, options) => {
       }
       isLastCallCut = false
       isLastCallUnentered = false
+      if (e.reason === 'error' && proceedAsk) {
+        // The limit came first: nothing is sent into it, and Goon's own limit path takes the session over.
+        if (proceedAsk.decision) proceedAsk = undefined
+        else await decideProceed($, 'limit', true)
+      }
+      if (proceedAsk?.decision === 'go') {
+        const { near, key } = proceedAsk
+        proceedAsk = undefined
+        await goAhead($, near, key, false) // no turn runs now: the note goes out as a prompt and starts one
+      }
       if (sentPrompt !== null && paths) {
         sentPrompt = null
         await refresh($)
@@ -1399,7 +1544,12 @@ export const register: Register = (on, options) => {
       return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null }
     }
     if (e.agentId === undefined) await clearInflight($) // this request carries the notes appended so far
-    if (e.agentId === undefined) await lastCallAtStep($)
+    if (e.agentId === undefined) {
+      isMainAtStep = true
+      await lastCallAtStep($)
+    }
+    const cut = await holdForProceed($, e, next.signal)
+    if (cut) return cut
     if (e.agentId === undefined) mainRequests++
     openStreams++
     try {
@@ -1413,6 +1563,7 @@ export const register: Register = (on, options) => {
   })
 
   on('tool.call', async ($, e, next) => {
+    if (e.tool === 'AskUserQuestion' && ownQuestions.has(e.questions[0]?.question ?? '')) return askOwn(e, next)
     const isPaused = (flag === 'pause' || flag === 'freeze') && (await isHeld($))
     const heldBeforeMs = isPaused ? await holdWhileHeld($, next.signal, `before ${e.tool}`, TOOL_HOLD_MAX_MS) : 0
     // A hold that reached the tool hook's limit must not let the tool start; the gate before the next request takes over.

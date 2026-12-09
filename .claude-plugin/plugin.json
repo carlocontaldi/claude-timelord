@@ -18,7 +18,7 @@
     "last_call_percent": {
       "type": "number",
       "title": "Last call at (%)",
-      "description": "When a usage limit (5-hour or weekly) reaches this percentage, Timelord tells a working session to save its progress and stop, then asks what to do at the reset. 0 turns it off.",
+      "description": "When a usage limit (5-hour or weekly) reaches this percentage, Timelord asks whether a working session should save its progress and stop (with no answer it does), then what to do at the reset. 0 turns it off.",
       "default": 99,
       "required": false
     }
